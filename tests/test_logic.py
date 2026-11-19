@@ -278,3 +278,63 @@ def test_pass_role_statement_covers_all_created_roles():
     statement = pass_role_statement(arn, "hello-world")
     assert statement["Resource"] == "arn:aws:iam::111111111111:role/ec2-job-runner/*"
     assert statement["Sid"] == "EC2JobRunnerPassRoles"
+
+
+# --- Permission set check ---
+
+
+class FakeIam:
+    """list_roles and simulate_principal_policy, with LandResearchUser missing iam:PassRole."""
+
+    def __init__(self, denied: dict[str, set[str]]):
+        self.denied = denied
+        self.roles = [
+            {"RoleName": f"AWSReservedSSO_{name}_0123456789abcdef", "Arn": f"arn:aws:iam::1:role/sso/{name}"}
+            for name in denied
+        ] + [{"RoleName": "not-a-permission-set", "Arn": "arn:aws:iam::1:role/x"}]
+
+    def get_paginator(self, name):
+        assert name == "list_roles"
+        roles = self.roles
+        return type("P", (), {"paginate": lambda self, **kw: [{"Roles": roles}]})()
+
+    def simulate_principal_policy(self, PolicySourceArn, ActionNames, **kw):
+        name = PolicySourceArn.rsplit("/", 1)[-1]
+        return {
+            "EvaluationResults": [
+                {"EvalActionName": a, "EvalDecision": "implicitDeny" if a in self.denied[name] else "allowed"}
+                for a in ActionNames
+            ]
+        }
+
+
+def test_sso_permission_set_roles():
+    from ec2_job_runner.setup import sso_permission_set_roles
+
+    iam = FakeIam({"LandResearchUser": set(), "My_Set": set()})
+    assert list(sso_permission_set_roles(iam)) == ["LandResearchUser", "My_Set"]
+
+
+def test_check_permission_sets_reports_missing_pass_role(capsys):
+    from ec2_job_runner.setup import check_permission_sets
+
+    iam = FakeIam({"LandResearchUser": {"iam:PassRole"}, "Admin": set()})
+    role = "arn:aws:iam::111111111111:role/ec2-job-runner/ec2-job-runner-hello-world"
+    assert check_permission_sets(iam, "hello-world", role, ["LandResearchUser", "Admin"], []) == [
+        "LandResearchUser",
+        "Admin",
+    ]
+    out = capsys.readouterr().out
+    assert "✓ Admin can launch hello-world" in out
+    assert "✗ LandResearchUser can't pass the role to EC2" in out
+    assert "the LandResearchUser permission set" in out
+    assert '"Resource": "arn:aws:iam::111111111111:role/ec2-job-runner/*"' in out
+
+
+def test_check_permission_sets_uses_saved_and_rejects_unknown():
+    from ec2_job_runner.setup import check_permission_sets
+
+    iam = FakeIam({"LandResearchUser": set()})
+    assert check_permission_sets(iam, "hello-world", "arn:r", [], ["LandResearchUser", "Gone"]) == ["LandResearchUser"]
+    with pytest.raises(UserError, match="Not assigned to this account: Nope"):
+        check_permission_sets(iam, "hello-world", "arn:r", ["Nope"], [])

@@ -33,6 +33,7 @@ class RecipeAccountConfig:
     instance_profile: str
     role_arn: str | None = None
     stack_name: str | None = None  # set when setup created the role with CloudFormation
+    permission_sets: list[str] = field(default_factory=list)  # users' SSO permission sets that setup checks
     extra: dict = field(default_factory=dict)
 
 

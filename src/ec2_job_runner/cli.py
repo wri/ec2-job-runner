@@ -364,12 +364,18 @@ def cmd_terminate(args) -> int:
     return 0
 
 
-def setup_rerun(args, *, network_flags: list[str], instance_profile: str, created: bool = False) -> ui.Rerun:
+def setup_rerun(
+    args, *, network_flags: list[str], instance_profile: str, created: bool = False, permission_sets: list[str] = ()
+) -> ui.Rerun:
     rerun = ui.base_rerun("setup", args.aws_profile, args.region).add(args.recipe)
     rerun.flag("--reconfigure", args.reconfigure).add(*network_flags)
     if created:
-        return rerun.flag("--create-instance-profile")
-    return rerun.flag("--instance-profile", instance_profile)
+        rerun.flag("--create-instance-profile")
+    else:
+        rerun.flag("--instance-profile", instance_profile)
+    for name in permission_sets:
+        rerun.flag("--permission-set", name)
+    return rerun
 
 
 def cmd_setup(args) -> int:
@@ -405,14 +411,21 @@ def cmd_setup(args) -> int:
         ignore_saved=args.reconfigure,
         account=identity.account_label,
     )
-    setup.print_next_steps(config, recipe.name)
+    setup.setup_permission_sets(session, recipe.name, config, args.permission_set, account=identity.account_label)
+    setup.print_notes(config)
 
     network_flags: list[str] = []
     if configured:
         network_flags = ["--reconfigure-network"] if args.reconfigure_network and not args.reconfigure else []
         network_flags += ["--network", "create"] if network.stack_name else ["--vpc-id", network.vpc_id]
     created = bool(config.stack_name) and (args.create_instance_profile or not args.instance_profile)
-    setup_rerun(args, network_flags=network_flags, instance_profile=config.instance_profile, created=created).show()
+    setup_rerun(
+        args,
+        network_flags=network_flags,
+        instance_profile=config.instance_profile,
+        created=created,
+        permission_sets=config.permission_sets,
+    ).show()
     return 0
 
 
@@ -505,6 +518,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--create-instance-profile",
         action="store_true",
         help="create (or update) a role for the recipe with CloudFormation, with Session Manager access only",
+    )
+    p.add_argument(
+        "--permission-set",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="SSO permission set your users sign in with, to check it can launch the recipe (repeatable; "
+        "default: the ones saved last time, else ask)",
     )
     p.add_argument(
         "--reconfigure",

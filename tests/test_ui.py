@@ -164,3 +164,15 @@ def test_setup_rerun_keeps_reconfigure():
     args = parse_args(["setup", "hello-world", "--reconfigure"])
     rerun = setup_rerun(args, network_flags=["--network", "create"], instance_profile="p", created=True)
     assert rerun.text() == "ec2-job setup hello-world --reconfigure --network create --create-instance-profile"
+
+
+def test_setup_rerun_lists_permission_sets():
+    args = parse_args(["setup", "hello-world", "--permission-set", "A"])
+    assert args.permission_set == ["A"]
+    rerun = setup_rerun(args, network_flags=[], instance_profile="p", permission_sets=["A", "B"])
+    assert rerun.text() == "ec2-job setup hello-world --instance-profile p --permission-set A --permission-set B"
+
+
+def test_resolve_multi_without_terminal_returns_empty():
+    assert ui.resolve_multi("Sets", [], ["A", "B"], flag="--x") == []
+    assert ui.resolve_multi("Sets", [], ["A", "B"], flag="--x", default=["B"]) == ["B"]

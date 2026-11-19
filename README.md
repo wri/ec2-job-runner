@@ -87,9 +87,13 @@ Leave out the recipe to pick one from a list.
    need (for example S3). Use `--create-instance-profile` or `--instance-profile <name>` to skip the question.
 3. Saves both to SSM parameters under `/ec2-job-runner/`, which users read. Later runs reuse what's saved; add
    `--reconfigure` to ignore it, choose again and replace it (or `--reconfigure-network` for just the network).
-4. Prints the `iam:PassRole` statement to add to the users' permission set. AWS requires it to launch an instance
-   with a role; it doesn't let users read or change IAM. For roles setup creates, one statement on
-   `role/ec2-job-runner/*` covers every recipe, so it's added once per account.
+4. **Users' permission sets:** asks which SSO permission sets your users sign in with (from those assigned to the
+   account; or `--permission-set NAME`, repeatable) and checks each one with IAM's policy simulator: can it pass
+   the recipe's role to EC2 (`iam:PassRole`) and do everything else `ec2-job` does? For any that can't pass the
+   role, it prints the statement to add to the permission set's inline policy. AWS requires `iam:PassRole` to
+   launch an instance with a role; it doesn't let users read or change IAM. For roles setup creates, one statement
+   on `role/ec2-job-runner/*` covers every recipe, so it's added once per account. Rerun setup after changing
+   the permission set to check again; it remembers which permission sets to check.
 
 ## Development
 

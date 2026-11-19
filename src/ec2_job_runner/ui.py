@@ -149,6 +149,31 @@ def resolve_text(
     return value
 
 
+def resolve_multi(
+    label: str,
+    given: list[str],
+    choices: Sequence[str],
+    *,
+    flag: str,
+    default: list[str] | None = None,
+    default_reason: str = "default",
+) -> list[str]:
+    """Several values from a list: the flag's values, else the default, else ask (tick any number). Returns [] if
+    it can't ask."""
+    if given:
+        note(label, ", ".join(given), flag)
+        return list(given)
+    if default:
+        note(label, ", ".join(default), f"{default_reason}; change with {flag}")
+        return list(default)
+    if not choices or not can_ask():
+        return []
+    values = _answer(questionary.checkbox(f"{label} (space to tick, Enter when done):", choices=list(choices)).ask())
+    if values:
+        note(label, ", ".join(values), f"chosen; next time use {flag}")
+    return values
+
+
 # --- Plain prompts (used where the rule above doesn't fit) -----------------------------------------------------
 
 

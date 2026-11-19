@@ -11,8 +11,10 @@
 from __future__ import annotations
 
 import json
+import re
 
 from botocore.exceptions import ClientError, WaiterError
+from rich.markup import escape
 
 from . import ui
 from .aws import UserError
@@ -481,24 +483,154 @@ def setup_recipe(
     for warning in check_role(iam, role["RoleName"]):
         ui.warn(warning)
     config = RecipeAccountConfig(
-        instance_profile=chosen["InstanceProfileName"], role_arn=role["Arn"], stack_name=stack_name
+        instance_profile=chosen["InstanceProfileName"],
+        role_arn=role["Arn"],
+        stack_name=stack_name,
+        permission_sets=current.permission_sets if current else [],
     )
     save_recipe_config(ssm, recipe_name, config)
     saved(f"{recipe_name} settings", recipe_param(recipe_name), account, session.region_name)
     return config
 
 
-def print_next_steps(config: RecipeAccountConfig, recipe_name: str) -> None:
-    statement = pass_role_statement(config.role_arn, recipe_name)
+# --- Users' permission sets -------------------------------------------------------------------------------
+
+SSO_ROLE_PATH = "/aws-reserved/sso.amazonaws.com/"
+
+# What users need for launch, run, connect, list and terminate (beyond iam:PassRole, checked separately).
+USER_ACTIONS = [
+    "ssm:GetParameter",
+    "ec2:DescribeInstanceTypeOfferings",
+    "ec2:DescribeSpotPriceHistory",
+    "pricing:GetProducts",
+    "ec2:RunInstances",
+    "ec2:CreateTags",
+    "ec2:DescribeInstances",
+    "ssm:DescribeInstanceInformation",
+    "ssm:StartSession",
+    "ec2:TerminateInstances",
+]
+
+
+def sso_permission_set_roles(iam) -> dict[str, str]:
+    """Permission set name -> ARN of the role Identity Center created for it in this account. Only permission sets
+    assigned to this account have one."""
+    roles: dict[str, str] = {}
+    for page in iam.get_paginator("list_roles").paginate(PathPrefix=SSO_ROLE_PATH):
+        for role in page["Roles"]:
+            match = re.fullmatch(r"AWSReservedSSO_(.+)_[0-9a-f]{16}", role["RoleName"])
+            if match:
+                roles[match[1]] = role["Arn"]
+    return dict(sorted(roles.items()))
+
+
+def denied_actions(iam, principal_arn: str, role_arn: str) -> list[str]:
+    """The actions in USER_ACTIONS, plus passing role_arn to EC2, that the principal isn't allowed (IAM's policy
+    simulator: identity policies, permission boundaries and SCPs)."""
+    denied = []
+    passing = iam.simulate_principal_policy(
+        PolicySourceArn=principal_arn,
+        ActionNames=["iam:PassRole"],
+        ResourceArns=[role_arn],
+        ContextEntries=[
+            {
+                "ContextKeyName": "iam:PassedToService",
+                "ContextKeyValues": ["ec2.amazonaws.com"],
+                "ContextKeyType": "string",
+            }
+        ],
+    )
+    others = iam.simulate_principal_policy(PolicySourceArn=principal_arn, ActionNames=USER_ACTIONS)
+    for result in passing["EvaluationResults"] + others["EvaluationResults"]:
+        if result["EvalDecision"] != "allowed":
+            denied.append(result["EvalActionName"])
+    return denied
+
+
+def setup_permission_sets(
+    session, recipe_name: str, config: RecipeAccountConfig, given: list[str], account: str = ""
+) -> None:
+    """Check the permission sets users sign in with, and save the list so later runs check them again."""
+    chosen = check_permission_sets(session.client("iam"), recipe_name, config.role_arn, given, config.permission_sets)
+    if chosen != config.permission_sets:
+        config.permission_sets = chosen
+        save_recipe_config(session.client("ssm"), recipe_name, config)
+        saved(f"{recipe_name} settings", recipe_param(recipe_name), account, session.region_name)
+
+
+def check_permission_sets(iam, recipe_name: str, role_arn: str, given: list[str], saved_sets: list[str]) -> list[str]:
+    """Ask which permission sets the recipe's users sign in with, check each can launch it, and say what to add
+    where it can't. Returns the permission sets checked."""
+    ui.heading("Users' permission sets")
+    try:
+        roles = sso_permission_set_roles(iam)
+    except ClientError as e:
+        ui.warn(f"Couldn't list this account's permission sets ({e.response['Error']['Code']}), so not checking them.")
+        print_pass_role_statement(role_arn, recipe_name)
+        return saved_sets
+    unknown = [name for name in given if name not in roles]
+    if unknown:
+        raise UserError(f"Not assigned to this account: {', '.join(unknown)}. Permission sets here: {', '.join(roles)}")
+    chosen = ui.resolve_multi(
+        "Permission sets",
+        given,
+        list(roles),
+        flag="--permission-set",
+        default=[name for name in saved_sets if name in roles],
+        default_reason="saved",
+    )
+    if not chosen:
+        ui.info("  No permission sets chosen, so not checking any.")
+        print_pass_role_statement(role_arn, recipe_name)
+        return []
+
+    needs_pass_role = []
+    for name in chosen:
+        with ui.status(f"Checking {name}..."):
+            denied = denied_actions(iam, roles[name], role_arn)
+        if not denied:
+            ui.info(f"  [green]✓[/green] {name} can launch {recipe_name}.")
+            continue
+        if denied == ["iam:PassRole"]:
+            ui.info(f"  [red]✗[/red] {name} can't pass the role to EC2 (iam:PassRole).")
+            needs_pass_role.append(name)
+        else:
+            ui.info(f"  [red]✗[/red] {name} isn't allowed: {', '.join(denied)}")
+            ui.info(
+                "    It can't launch or manage instances, so iam:PassRole alone won't help. Users need a permission "
+                "set with EC2 and Session Manager access, such as one with PowerUserAccess."
+            )
+    if needs_pass_role:
+        print_pass_role_statement(role_arn, recipe_name, needs_pass_role)
+    return chosen
+
+
+def print_pass_role_statement(role_arn: str, recipe_name: str, permission_sets: list[str] | None = None) -> None:
+    statement = pass_role_statement(role_arn, recipe_name)
     ui.heading("Next step")
-    print(
-        "So users with a power-user permission set can launch with this instance profile, an Identity Center\n"
-        "admin needs to add this statement to the permission set's inline policy. AWS requires iam:PassRole to\n"
-        "attach a role to an instance; it doesn't let users read or change IAM.\n"
+    if permission_sets and len(permission_sets) > 1:
+        where = f"the inline policy of each of these permission sets: {', '.join(permission_sets)}"
+    elif permission_sets:
+        where = f"the inline policy of the {permission_sets[0]} permission set"
+    else:
+        where = "the inline policy of the permission set your users sign in with"
+    ui.info(
+        f"Add this statement to {escape(where)}, in IAM Identity Center or wherever you manage permission sets as "
+        "code. Then rerun setup to check."
+    )
+    ui.info(
+        "[dim]AWS requires iam:PassRole to attach a role to an instance. It doesn't let users read or change IAM."
+        + (
+            " It covers every role setup creates, so it only needs adding once."
+            if statement["Sid"] == "EC2JobRunnerPassRoles"
+            else ""
+        )
+        + "[/dim]\n"
     )
     print(json.dumps(statement, indent=2))
-    if statement["Sid"] == "EC2JobRunnerPassRoles":
-        print("\nIt covers every role setup creates, so if it's already there, there's nothing to do.")
+
+
+def print_notes(config: RecipeAccountConfig) -> None:
     if config.stack_name:
         print(
             f"\nThe role only has Session Manager access. Delete the {config.stack_name} stack to remove it\n"
