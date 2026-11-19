@@ -68,7 +68,13 @@ ec2-job --aws-profile <admin-profile> setup hello-world
 
 ## Development
 
-Clone the repo and install it as an editable tool, so `ec2-job` is on your PATH and picks up code changes
+Inside the repo, `uv run` runs the current code with no install:
+
+```
+uv run ec2-job --aws-profile <profile> run hello-world --spot --terminate-when-done
+```
+
+To use `ec2-job` from any folder, install it as an editable tool, so it's on your PATH and picks up code changes
 immediately:
 
 ```
