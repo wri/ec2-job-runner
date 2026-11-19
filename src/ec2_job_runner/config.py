@@ -1,0 +1,83 @@
+"""Per-account settings, stored as JSON in SSM Parameter Store by `ec2-job setup`.
+
+Admins write them; users only need ssm:GetParameter to read them. Nothing account-specific lives in this repo.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, dataclass, field
+
+from botocore.exceptions import ClientError
+
+from .aws import UserError
+
+PARAM_PREFIX = "/ec2-job-runner"
+NETWORK_PARAM = f"{PARAM_PREFIX}/network"
+
+
+def profile_param(profile_name: str) -> str:
+    return f"{PARAM_PREFIX}/profiles/{profile_name}"
+
+
+@dataclass
+class NetworkConfig:
+    vpc_id: str
+    security_group_id: str
+    subnets: dict[str, str]  # availability zone -> subnet ID
+    stack_name: str | None = None  # set when setup created the VPC with CloudFormation
+
+
+@dataclass
+class ProfileAccountConfig:
+    instance_profile: str
+    role_arn: str | None = None
+    extra: dict = field(default_factory=dict)
+
+
+def read_param(ssm, name: str) -> dict | None:
+    try:
+        value = ssm.get_parameter(Name=name)["Parameter"]["Value"]
+    except ClientError as e:
+        if e.response["Error"]["Code"] == "ParameterNotFound":
+            return None
+        raise
+    return json.loads(value)
+
+
+def write_param(ssm, name: str, data: dict, description: str) -> None:
+    ssm.put_parameter(
+        Name=name,
+        Value=json.dumps(data, indent=2, sort_keys=True),
+        Type="String",
+        Overwrite=True,
+        Description=description,
+    )
+
+
+def load_network(ssm) -> NetworkConfig:
+    data = read_param(ssm, NETWORK_PARAM)
+    if data is None:
+        raise UserError(
+            f"This account isn't set up for ec2-job-runner yet (no {NETWORK_PARAM} parameter).\n"
+            "An admin needs to run: ec2-job setup <profile>"
+        )
+    return NetworkConfig(**data)
+
+
+def save_network(ssm, network: NetworkConfig) -> None:
+    write_param(ssm, NETWORK_PARAM, asdict(network), "ec2-job-runner network settings (written by ec2-job setup)")
+
+
+def load_profile_config(ssm, profile_name: str) -> ProfileAccountConfig | None:
+    data = read_param(ssm, profile_param(profile_name))
+    return ProfileAccountConfig(**data) if data is not None else None
+
+
+def save_profile_config(ssm, profile_name: str, config: ProfileAccountConfig) -> None:
+    write_param(
+        ssm,
+        profile_param(profile_name),
+        asdict(config),
+        f"ec2-job-runner settings for the {profile_name} profile (written by ec2-job setup)",
+    )
