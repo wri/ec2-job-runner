@@ -377,7 +377,10 @@ def cmd_setup(args) -> int:
     with ui.status("Checking your AWS session..."):
         identity = get_identity(session, with_account_name=True)
     ui.heading(f"Setting up account {identity.account_label}, {session.region_name}, for the {recipe.name} recipe")
-    ui.note("Signed in as", identity.arn)
+    if identity.permission_set:
+        ui.note("Permission set", identity.permission_set)
+    else:
+        ui.note("Signed in as", identity.arn)
     owner = owner_from_identity(identity) or "unknown"
     tags = [{"Key": "wri:owner", "Value": owner}, {"Key": "wri:project", "Value": "ec2-job-runner"}]
     network, configured = setup.setup_network(session, args.reconfigure_network, tags, args.network, args.vpc_id)

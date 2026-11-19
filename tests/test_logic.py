@@ -252,3 +252,9 @@ def test_aws_profile_before_or_after_subcommand():
 def test_account_label():
     assert Identity("111111111111", SSO_ARN).account_label == "111111111111"
     assert Identity("111111111111", SSO_ARN, "land-research").account_label == "land-research (111111111111)"
+
+
+def test_permission_set():
+    arn = "arn:aws:sts::111111111111:assumed-role/AWSReservedSSO_My_Admin_Set_87bdc7cadd56d679/jane@example.org"
+    assert Identity("111111111111", arn).permission_set == "My_Admin_Set"
+    assert Identity("111111111111", "arn:aws:iam::111111111111:user/bob").permission_set is None

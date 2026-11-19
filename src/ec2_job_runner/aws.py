@@ -9,6 +9,7 @@ import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 
 DEFAULT_REGION = "us-east-1"
+SSO_ROLE_RE = re.compile(r":assumed-role/AWSReservedSSO_(?P<permission_set>.+)_[0-9a-f]{16}/")
 EMAIL_RE = re.compile(r"^[^@\s/]+@[^@\s/]+\.[^@\s/]+$")
 
 
@@ -30,6 +31,12 @@ class Identity:
     def account_label(self) -> str:
         """`name (number)`, or just the number if the name isn't known."""
         return f"{self.account_name} ({self.account})" if self.account_name else self.account
+
+    @property
+    def permission_set(self) -> str | None:
+        """The SSO permission set, from a role named AWSReservedSSO_<permission set>_<16 hex digits>."""
+        match = SSO_ROLE_RE.search(self.arn)
+        return match["permission_set"] if match else None
 
     @property
     def session_name(self) -> str | None:
