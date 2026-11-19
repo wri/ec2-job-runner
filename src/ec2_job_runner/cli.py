@@ -410,9 +410,8 @@ def cmd_setup(args) -> int:
         tags,
         ignore_saved=args.reconfigure,
         account=identity.account_label,
-        permission_sets=args.permission_set,
     )
-    setup.check_access(session.client("iam"), recipe.name, config.role_arn, config.permission_sets)
+    checked = setup.check_access(session.client("iam"), recipe.name, config.role_arn, args.permission_set)
 
     network_flags: list[str] = []
     if configured:
@@ -424,7 +423,7 @@ def cmd_setup(args) -> int:
         network_flags=network_flags,
         instance_profile=config.instance_profile,
         created=created,
-        permission_sets=config.permission_sets,
+        permission_sets=checked,
     ).show()
     return 0
 
@@ -524,8 +523,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         metavar="NAME",
-        help="SSO permission set your users sign in with, to check it can launch the recipe (repeatable; "
-        "default: the ones saved last time, else ask)",
+        help="SSO permission set to check can launch the recipe (repeatable; default: ask)",
     )
     p.add_argument(
         "--reconfigure",

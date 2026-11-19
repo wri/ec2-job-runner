@@ -6,7 +6,7 @@ Admins write them; users only need ssm:GetParameter to read them. Nothing accoun
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 
 from botocore.exceptions import ClientError
 
@@ -33,8 +33,13 @@ class RecipeAccountConfig:
     instance_profile: str
     role_arn: str | None = None
     stack_name: str | None = None  # set when setup created the role with CloudFormation
-    permission_sets: list[str] = field(default_factory=list)  # users' SSO permission sets that setup checks
     extra: dict = field(default_factory=dict)
+
+
+def _from_dict(cls, data: dict):
+    """Build a settings dataclass, ignoring keys it doesn't know (written by a newer or older version)."""
+    known = {f.name for f in fields(cls)}
+    return cls(**{k: v for k, v in data.items() if k in known})
 
 
 def read_param(ssm, name: str) -> dict | None:
@@ -64,7 +69,7 @@ def load_network(ssm) -> NetworkConfig:
             f"This account isn't set up for ec2-job-runner yet (no {NETWORK_PARAM} parameter).\n"
             "An admin needs to run: ec2-job setup <recipe>"
         )
-    return NetworkConfig(**data)
+    return _from_dict(NetworkConfig, data)
 
 
 def save_network(ssm, network: NetworkConfig) -> None:
@@ -73,7 +78,7 @@ def save_network(ssm, network: NetworkConfig) -> None:
 
 def load_recipe_config(ssm, recipe_name: str) -> RecipeAccountConfig | None:
     data = read_param(ssm, recipe_param(recipe_name))
-    return RecipeAccountConfig(**data) if data is not None else None
+    return _from_dict(RecipeAccountConfig, data) if data is not None else None
 
 
 def save_recipe_config(ssm, recipe_name: str, config: RecipeAccountConfig) -> None:
