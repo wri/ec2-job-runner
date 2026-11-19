@@ -29,19 +29,19 @@ default = "master"
 [setup]
 script_file = "carbon-budget-setup.sh"
 
-# Permissions for the role `ec2-job setup carbon-budget` creates (on top of Session Manager). gfw2-data and gfw-files
-# are in another account, so their bucket policies must allow the role too; setup prints what to add.
-# The model never deletes from S3, so there's no s3:DeleteObject.
+# Permissions for the role `ec2-job setup carbon-budget` creates (on top of Session Manager). The buckets are in other
+# accounts, so their bucket policies must allow the role too; setup checks them and prints what to add.
+# The model never deletes from S3, so there's no s3:DeleteObject. s3:PutObject covers multipart uploads.
 [[role.statements]]
 Sid = "ListModelBuckets"
 Effect = "Allow"
-Action = ["s3:ListBucket", "s3:GetBucketLocation"]
+Action = ["s3:ListBucket"]
 Resource = ["arn:aws:s3:::gfw2-data", "arn:aws:s3:::gfw-files", "arn:aws:s3:::gfw-data-lake"]
 
 [[role.statements]]
 Sid = "ReadWriteModelData"
 Effect = "Allow"
-Action = ["s3:GetObject", "s3:PutObject", "s3:AbortMultipartUpload", "s3:ListMultipartUploadParts"]
+Action = ["s3:GetObject", "s3:PutObject"]
 Resource = ["arn:aws:s3:::gfw2-data/*", "arn:aws:s3:::gfw-files/*"]
 
 [[role.statements]]

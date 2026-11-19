@@ -7,7 +7,8 @@
 3. Record both in SSM parameters, which users read.
 4. Check the SSO permission sets you choose can launch the recipe, and print the iam:PassRole statement for any
    that can't.
-5. Print the bucket policy statements the role needs on buckets in other accounts.
+5. For buckets in other accounts, check their bucket policies let the role in (with profiles for those accounts), and
+   print the statements to add where they don't.
 """
 
 from __future__ import annotations
@@ -15,11 +16,11 @@ from __future__ import annotations
 import json
 import re
 
-from botocore.exceptions import ClientError, WaiterError
+from botocore.exceptions import BotoCoreError, ClientError, WaiterError
 from rich.markup import escape
 
 from . import ui
-from .aws import UserError
+from .aws import UserError, make_session
 from .config import (
     NETWORK_PARAM,
     NetworkConfig,
@@ -429,6 +430,18 @@ def _as_list(value) -> list:
     return [value] if isinstance(value, str) else list(value)
 
 
+def _denied(results: list[dict]) -> list[str]:
+    """`action on resource` for each denial in simulate_principal_policy results."""
+    denied = []
+    for result in results:
+        decisions = {
+            r["EvalResourceName"]: r["EvalResourceDecision"] for r in result.get("ResourceSpecificResults", [])
+        }
+        decisions = decisions or {result["EvalResourceName"]: result["EvalDecision"]}
+        denied += [f"{result['EvalActionName']} on {arn}" for arn, d in decisions.items() if d != "allowed"]
+    return denied
+
+
 def check_role(iam, role: dict, statements: list[dict] = ()) -> list[str]:
     """Warnings about the role (best effort): no Session Manager policy, or missing what the recipe's statements
     allow (by IAM's policy simulator, so only the role's own policies count, not bucket policies)."""
@@ -451,12 +464,7 @@ def check_role(iam, role: dict, statements: list[dict] = ()) -> list[str]:
             )["EvaluationResults"]
         except ClientError as e:
             return warnings + [f"Couldn't check the role's permissions ({e.response['Error']['Code']})."]
-        for result in results:
-            decisions = {
-                r["EvalResourceName"]: r["EvalResourceDecision"] for r in result.get("ResourceSpecificResults", [])
-            }
-            decisions = decisions or {result["EvalResourceName"]: result["EvalDecision"]}
-            denied += [f"{result['EvalActionName']} on {arn}" for arn, d in decisions.items() if d != "allowed"]
+        denied += _denied(results)
     if denied:
         warnings.append(f"Role {role['RoleName']} isn't allowed what the recipe needs: {'; '.join(denied)}")
     return warnings
@@ -673,22 +681,91 @@ def bucket_policy_statements(role_arn: str, statements: list[dict], skip_buckets
     return by_bucket
 
 
-def print_bucket_policies(session, role_arn: str, statements: list[dict]) -> None:
-    """Print the bucket policy statements needed for buckets the recipe uses that aren't in this account."""
+def find_bucket_policies(sessions: list, buckets: list[str]) -> dict[str, tuple[str, str | None]]:
+    """Bucket -> (owner account ID, bucket policy, or None if it has none), for buckets owned by one of the sessions'
+    accounts. ExpectedBucketOwner makes S3 refuse a bucket that's in another account."""
+    found: dict[str, tuple[str, str | None]] = {}
+    for session in sessions:
+        account = session.client("sts").get_caller_identity()["Account"]
+        s3 = session.client("s3")
+        for bucket in buckets:
+            if bucket in found:
+                continue
+            try:
+                found[bucket] = (account, s3.get_bucket_policy(Bucket=bucket, ExpectedBucketOwner=account)["Policy"])
+            except ClientError as e:
+                if e.response["Error"]["Code"] == "NoSuchBucketPolicy":
+                    found[bucket] = (account, None)
+    return found
+
+
+def denied_by_bucket(iam, role_arn: str, entries: list[dict], owner: str, policy: str | None) -> list[str]:
+    """What the role can't do in a bucket in another account, judging the role's policies and the bucket's policy
+    together. Without a bucket policy, nothing is allowed across accounts."""
+    if policy is None:
+        return [f"{a} on {r}" for e in entries for a in _as_list(e["Action"]) for r in _as_list(e["Resource"])]
+    denied = []
+    for entry in entries:
+        results = iam.simulate_principal_policy(
+            PolicySourceArn=role_arn,
+            ActionNames=_as_list(entry["Action"]),
+            ResourceArns=_as_list(entry["Resource"]),
+            ResourcePolicy=policy,
+            ResourceOwner=f"arn:aws:iam::{owner}:root",
+        )["EvaluationResults"]
+        denied += _denied(results)
+    return denied
+
+
+def check_buckets(session, role_arn: str, statements: list[dict], given: list[str]) -> list[str]:
+    """For buckets the recipe's statements name that aren't in this account: read their bucket policies with
+    profiles for the owners' accounts, check the role can use each bucket, and print the statements to add where it
+    can't or where no profile could read the policy. Returns the profiles chosen."""
     if not statements:
-        return
+        return []
     try:
         own = {b["Name"] for b in session.client("s3").list_buckets()["Buckets"]}
     except ClientError:
         own = set()
     by_bucket = bucket_policy_statements(role_arn, statements, own)
     if not by_bucket:
-        return
+        return []
     ui.heading("Buckets in other accounts")
-    ui.info(
-        "The role's own policy isn't enough for buckets in another account: their bucket policies must allow it too. "
-        "Add these statements in the bucket owners' accounts, unless a bucket's policy already allows this account."
+    ui.info(f"  Their bucket policies must let the role in too: {', '.join(by_bucket)}")
+    profiles = ui.resolve_multi(
+        "Profiles in those accounts, to read the bucket policies",
+        given,
+        sorted(session.available_profiles),
+        flag="--bucket-profile",
     )
+    sessions = []
+    for profile in profiles:
+        try:
+            other = make_session(profile, session.region_name)
+            other.client("sts").get_caller_identity()
+            sessions.append(other)
+        except (ClientError, BotoCoreError) as e:
+            ui.warn(f"Can't use profile {profile}: {e}")
+    found = find_bucket_policies(sessions, list(by_bucket))
+
+    iam = session.client("iam")
+    to_add: dict[str, list[dict]] = {}
     for bucket, entries in by_bucket.items():
-        ui.info(f"\n[bold]{escape(bucket)}[/bold]")
+        if bucket not in found:
+            ui.info(f"  [yellow]?[/yellow] {escape(bucket)}: not checked (none of the profiles can read its policy)")
+            to_add[bucket] = entries
+            continue
+        owner, policy = found[bucket]
+        denied = denied_by_bucket(iam, role_arn, entries, owner, policy)
+        if denied:
+            ui.info(f"  [red]✗[/red] {escape(bucket)} (account {owner}) doesn't allow: {escape('; '.join(denied))}")
+            to_add[bucket] = entries
+        else:
+            ui.info(f"  [green]✓[/green] {escape(bucket)} (account {owner}) lets the role in.")
+    for bucket, entries in to_add.items():
+        owner = f" (account {found[bucket][0]})" if bucket in found else ""
+        ui.info(
+            f"\nAdd to the bucket policy of [bold]{escape(bucket)}[/bold]{owner}, unless it already allows the role:"
+        )
         print(json.dumps(entries if len(entries) > 1 else entries[0], indent=2))
+    return profiles

@@ -1,6 +1,7 @@
 from datetime import UTC, datetime
 
 import pytest
+from botocore.exceptions import ClientError
 
 from ec2_job_runner.aws import Identity, UserError, owner_from_identity, validate_owner
 from ec2_job_runner.cli import build_parser, command_to_script, parse_args
@@ -11,6 +12,8 @@ from ec2_job_runner.recipe import list_recipes, load_recipe
 from ec2_job_runner.setup import (
     bucket_policy_statements,
     check_role,
+    denied_by_bucket,
+    find_bucket_policies,
     instance_profile_template,
     network_from_stack_outputs,
     network_template,
@@ -331,7 +334,7 @@ class FakeRoleIam:
         arn = "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore" if self.ssm_core else "arn:aws:iam::1:policy/x"
         return {"AttachedPolicies": [{"PolicyArn": arn}]}
 
-    def simulate_principal_policy(self, PolicySourceArn, ActionNames, ResourceArns):
+    def simulate_principal_policy(self, PolicySourceArn, ActionNames, ResourceArns, **kw):
         def decision(action, arn):
             return "implicitDeny" if (action, arn) in self.denied else "allowed"
 
@@ -358,6 +361,46 @@ def test_check_role_reports_missing_recipe_permissions():
     assert "s3:GetObject on arn:aws:s3:::b/*" in warning
     [warning] = check_role(FakeRoleIam(set(), ssm_core=False), role, [])
     assert "AmazonSSMManagedInstanceCore" in warning
+
+
+class FakeOwnerSession:
+    """sts and s3 for an account that owns some buckets; S3 refuses others because of ExpectedBucketOwner."""
+
+    def __init__(self, account: str, policies: dict[str, str | None]):
+        self.account, self.policies = account, policies
+
+    def client(self, name):
+        return self
+
+    def get_caller_identity(self):
+        return {"Account": self.account}
+
+    def get_bucket_policy(self, Bucket, ExpectedBucketOwner):
+        assert ExpectedBucketOwner == self.account
+        if Bucket not in self.policies:
+            raise ClientError({"Error": {"Code": "AccessDenied"}}, "GetBucketPolicy")
+        if self.policies[Bucket] is None:
+            raise ClientError({"Error": {"Code": "NoSuchBucketPolicy"}}, "GetBucketPolicy")
+        return {"Policy": self.policies[Bucket]}
+
+
+def test_find_bucket_policies_uses_the_owning_account():
+    main = FakeOwnerSession("1", {"a": "{policy a}", "b": None})
+    prod = FakeOwnerSession("2", {"c": "{policy c}"})
+    assert find_bucket_policies([main, prod], ["a", "b", "c", "d"]) == {
+        "a": ("1", "{policy a}"),
+        "b": ("1", None),
+        "c": ("2", "{policy c}"),
+    }
+
+
+def test_denied_by_bucket():
+    entries = [{"Effect": "Allow", "Action": ["s3:GetObject"], "Resource": "arn:aws:s3:::b/*"}]
+    # No bucket policy: nothing is allowed across accounts, so no need to simulate.
+    assert denied_by_bucket(None, "arn:aws:iam::1:role/r", entries, "2", None) == ["s3:GetObject on arn:aws:s3:::b/*"]
+    iam = FakeRoleIam({("s3:GetObject", "arn:aws:s3:::b/*")})
+    assert denied_by_bucket(iam, "arn:aws:iam::1:role/r", entries, "2", "{}") == ["s3:GetObject on arn:aws:s3:::b/*"]
+    assert denied_by_bucket(FakeRoleIam(set()), "arn:aws:iam::1:role/r", entries, "2", "{}") == []
 
 
 def test_pass_role_statement_covers_all_created_roles():

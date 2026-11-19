@@ -133,9 +133,12 @@ Leave out the recipe to pick one from a list.
    on `role/ec2-job-runner/*` covers every recipe, so it's added once per account. Rerun setup after changing
    the permission set to check again.
 5. **Buckets in other accounts:** if the recipe's `[role]` statements name S3 buckets that aren't in this account,
-   prints the statements to add to their bucket policies (the role's own policy isn't enough across accounts). For
-   carbon-budget in land-research, that's `gfw2-data` and `gfw-files` in the main account. `gfw-data-lake` already
-   lets the land-research account read it.
+   their bucket policies must let the role in too. Setup asks for AWS CLI profiles in the buckets' accounts (or
+   `--bucket-profile PROFILE`, repeatable), reads the bucket policies with them, and checks the role's access with
+   IAM's policy simulator. For buckets that don't let the role in, or that no profile could read, it prints the
+   statements to add to their bucket policies. For carbon-budget in land-research, `gfw2-data` and `gfw-files` are
+   in the WRI management account and need the statements; `gfw-data-lake` (GFW Production) already lets the
+   land-research account read it.
 
 To remove a recipe's role, first point the recipe at another instance profile
 (`setup <recipe> --instance-profile <name>`), then delete its `ec2-job-runner-recipe-<recipe>` stack. Launches

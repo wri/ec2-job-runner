@@ -384,7 +384,13 @@ def cmd_terminate(args) -> int:
 
 
 def setup_rerun(
-    args, *, network_flags: list[str], instance_profile: str, created: bool = False, permission_sets: list[str] = ()
+    args,
+    *,
+    network_flags: list[str],
+    instance_profile: str,
+    created: bool = False,
+    permission_sets: list[str] = (),
+    bucket_profiles: list[str] = (),
 ) -> ui.Rerun:
     rerun = ui.base_rerun("setup", args.aws_profile, args.region).add(args.recipe)
     rerun.flag("--reconfigure", args.reconfigure).add(*network_flags)
@@ -394,6 +400,8 @@ def setup_rerun(
         rerun.flag("--instance-profile", instance_profile)
     for name in permission_sets:
         rerun.flag("--permission-set", name)
+    for name in bucket_profiles:
+        rerun.flag("--bucket-profile", name)
     return rerun
 
 
@@ -432,7 +440,7 @@ def cmd_setup(args) -> int:
         role_statements=recipe.role_statements,
     )
     checked = setup.check_access(session.client("iam"), recipe.name, config.role_arn, args.permission_set)
-    setup.print_bucket_policies(session, config.role_arn, recipe.role_statements)
+    bucket_profiles = setup.check_buckets(session, config.role_arn, recipe.role_statements, args.bucket_profile)
 
     network_flags: list[str] = []
     if configured:
@@ -445,6 +453,7 @@ def cmd_setup(args) -> int:
         instance_profile=config.instance_profile,
         created=created,
         permission_sets=checked,
+        bucket_profiles=bucket_profiles,
     ).show()
     return 0
 
@@ -551,6 +560,14 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         metavar="NAME",
         help="SSO permission set to check can launch the recipe (repeatable; default: ask)",
+    )
+    p.add_argument(
+        "--bucket-profile",
+        action="append",
+        default=[],
+        metavar="PROFILE",
+        help="AWS CLI profile in the account that owns a bucket the recipe uses, to check its bucket policy lets the "
+        "role in (repeatable; default: ask)",
     )
     p.add_argument(
         "--reconfigure",

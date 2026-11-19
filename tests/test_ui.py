@@ -175,6 +175,15 @@ def test_setup_rerun_lists_permission_sets():
     assert rerun.text() == "ec2-job setup hello-world --instance-profile p --permission-set A --permission-set B"
 
 
+def test_setup_rerun_lists_bucket_profiles():
+    args = parse_args(["setup", "carbon-budget", "--bucket-profile", "main"])
+    assert args.bucket_profile == ["main"]
+    rerun = setup_rerun(args, network_flags=[], instance_profile="p", bucket_profiles=["main", "prod"])
+    assert (
+        rerun.text() == "ec2-job setup carbon-budget --instance-profile p --bucket-profile main --bucket-profile prod"
+    )
+
+
 def test_resolve_multi_without_terminal_returns_empty():
     assert ui.resolve_multi("Sets", [], ["A", "B"], flag="--x") == []
     assert ui.resolve_multi("Sets", [], ["A", "B"], flag="--x", default=["B"]) == ["B"]
