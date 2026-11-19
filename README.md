@@ -36,6 +36,32 @@ profile's role, not you), then terminates the instance two minutes later. Add `-
 also check the role can list a bucket.
 Detach with `Ctrl-a d`; the job keeps running.
 
+## Running the carbon flux model
+
+The `carbon-budget` recipe runs [wri/carbon-budget](https://github.com/wri/carbon-budget). At first boot the instance
+combines its local NVMe disks into `/mnt/ext` (Docker's data goes there), installs Docker, clones the repo on the
+chosen branch (default `master`; change with `--env CARBON_BUDGET_BRANCH=<branch>`) and builds the image. Then
+`run-model` runs the model in the container, using the instance profile for S3. Without arguments it opens a shell in
+the container.
+
+A two-tile test without uploads:
+
+```
+ec2-job run carbon-budget --spot --size small --env CARBON_BUDGET_BRANCH=<branch> -- \
+  run-model python -m run_full_model -t std -s all -r -nu -l 00N_000E,00N_010E -ce loss -sp -ln "Two tile test"
+```
+
+A full run (on-demand, so it isn't interrupted; replace `-d` with the run's date):
+
+```
+ec2-job run carbon-budget --on-demand --size full --env CARBON_BUDGET_BRANCH=<branch> -- \
+  run-model python -m run_full_model -t std -s all -l all -r -d 20260302 -ce loss -si -ln "Full model run"
+```
+
+Or `ec2-job launch carbon-budget`, then run `run-model` yourself. Everything on the local disks is lost when the
+instance terminates, so make sure outputs are uploaded (no `-nu`) before it does. Instances terminate after
+`--max-hours` (36 by default).
+
 ## Commands
 
 | Command | What it does |
@@ -83,9 +109,10 @@ Leave out the recipe to pick one from a list.
    subnets in an existing VPC.
 2. **Instance profile** for the recipe: create a role with CloudFormation (stack
    `ec2-job-runner-recipe-<recipe>`, role and instance profile `ec2-job-runner-<recipe>` under the IAM path
-   `/ec2-job-runner/`), or pick an existing instance profile. A created role has only
-   `AmazonSSMManagedInstanceCore`, which is all hello-world needs. An existing one needs that plus whatever the jobs
-   need (for example S3). Use `--create-instance-profile` or `--instance-profile <name>` to skip the question.
+   `/ec2-job-runner/`), or pick an existing instance profile. A created role has `AmazonSSMManagedInstanceCore`
+   (all hello-world needs) plus the statements in the recipe's `[role]` section (for carbon-budget, S3 access). An
+   existing one needs the same; setup checks it with IAM's policy simulator and warns about anything missing. Use
+   `--create-instance-profile` or `--instance-profile <name>` to skip the question.
 3. Saves both to SSM parameters under `/ec2-job-runner/`, which users read. Later runs reuse what's saved; add
    `--reconfigure` to ignore it, choose again and replace it (or `--reconfigure-network` for just the network).
 4. **Checks users' access:** asks which SSO permission sets to check (from those assigned to the account; or
@@ -95,6 +122,10 @@ Leave out the recipe to pick one from a list.
    launch an instance with a role; it doesn't let users read or change IAM. For roles setup creates, one statement
    on `role/ec2-job-runner/*` covers every recipe, so it's added once per account. Rerun setup after changing
    the permission set to check again.
+5. **Buckets in other accounts:** if the recipe's `[role]` statements name S3 buckets that aren't in this account,
+   prints the statements to add to their bucket policies (the role's own policy isn't enough across accounts). For
+   carbon-budget in land-research, that's `gfw2-data` and `gfw-files` in the main account. `gfw-data-lake` already
+   lets the land-research account read it.
 
 To remove a recipe's role, first point the recipe at another instance profile
 (`setup <recipe> --instance-profile <name>`), then delete its `ec2-job-runner-recipe-<recipe>` stack. Launches
@@ -129,4 +160,10 @@ uv run ruff check . && uv run ruff format --check .
 ## Recipes
 
 A recipe is a TOML file in [src/ec2_job_runner/recipes](src/ec2_job_runner/recipes).
-[hello-world.toml](src/ec2_job_runner/recipes/hello-world.toml) is the template to copy.
+[hello-world.toml](src/ec2_job_runner/recipes/hello-world.toml) is the template to copy;
+[carbon-budget.toml](src/ec2_job_runner/recipes/carbon-budget.toml) shows the rest:
+
+- `[variables.NAME]`: settings the setup script or command reads from the environment, with a `label` and a
+  `default` (no default means launch asks). Users change them with `--env NAME=VALUE`.
+- `[setup] script_file`: a setup script next to the TOML file, run as root at first boot with the job's environment.
+- `[[role.statements]]`: IAM statements for the role setup creates.

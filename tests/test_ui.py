@@ -178,3 +178,14 @@ def test_setup_rerun_lists_permission_sets():
 def test_resolve_multi_without_terminal_returns_empty():
     assert ui.resolve_multi("Sets", [], ["A", "B"], flag="--x") == []
     assert ui.resolve_multi("Sets", [], ["A", "B"], flag="--x", default=["B"]) == ["B"]
+
+
+def test_recipe_variables_use_env_flag_else_default(capsys):
+    from ec2_job_runner.cli import resolve_env
+    from ec2_job_runner.recipe import load_recipe
+
+    recipe = load_recipe("carbon-budget")
+    assert resolve_env(recipe, []) == {"CARBON_BUDGET_BRANCH": "master"}
+    assert "change with --env CARBON_BUDGET_BRANCH=..." in capsys.readouterr().out
+    env = resolve_env(recipe, ["CARBON_BUDGET_BRANCH=v2", "X=1"])
+    assert env == {"CARBON_BUDGET_BRANCH": "v2", "X": "1"}

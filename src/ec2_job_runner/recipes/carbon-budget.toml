@@ -1,0 +1,51 @@
+# The forest carbon flux model, https://github.com/wri/carbon-budget.
+#
+# The model runs in Docker. `run-model` builds the image from the checked-out branch and starts the container with
+# the instance profile's credentials, e.g.:
+#
+#   ec2-job run carbon-budget --size small --env CARBON_BUDGET_BRANCH=version_1_4_3_2025_TCL_update -- \
+#     run-model python -m run_full_model -t std -s all -r -nu -l 00N_000E,00N_010E -ce loss -sp -ln "Two tile test"
+#
+# Or `ec2-job launch carbon-budget`, then `run-model` on the instance for a shell in the container.
+
+name = "carbon-budget"
+description = "Forest carbon flux model (wri/carbon-budget), in Docker on the instance's local disks"
+project_tag = "carbon-budget"
+
+[instance]
+default_max_hours = 36
+arch = "amd64"           # no Graviton: the Docker image and compiled C++ would need ARM builds
+root_volume_gb = 30      # the OS, apt and the repo; Docker and the model's data go on the local disks
+
+# x86 types with local NVMe disks (instance store), which setup combines into /mnt/ext.
+[instance.types]
+small = ["r5d.xlarge", "r5ad.xlarge", "r6id.xlarge"]
+full = ["r5d.24xlarge", "r5ad.24xlarge", "r6id.24xlarge"]   # 96 vCPUs, 768 GB: what the model is tuned for
+
+[variables.CARBON_BUDGET_BRANCH]
+label = "carbon-budget branch"
+default = "master"
+
+[setup]
+script_file = "carbon-budget-setup.sh"
+
+# Permissions for the role `ec2-job setup carbon-budget` creates (on top of Session Manager). gfw2-data and gfw-files
+# are in another account, so their bucket policies must allow the role too; setup prints what to add.
+# The model never deletes from S3, so there's no s3:DeleteObject.
+[[role.statements]]
+Sid = "ListModelBuckets"
+Effect = "Allow"
+Action = ["s3:ListBucket", "s3:GetBucketLocation"]
+Resource = ["arn:aws:s3:::gfw2-data", "arn:aws:s3:::gfw-files", "arn:aws:s3:::gfw-data-lake"]
+
+[[role.statements]]
+Sid = "ReadWriteModelData"
+Effect = "Allow"
+Action = ["s3:GetObject", "s3:PutObject", "s3:AbortMultipartUpload", "s3:ListMultipartUploadParts"]
+Resource = ["arn:aws:s3:::gfw2-data/*", "arn:aws:s3:::gfw-files/*"]
+
+[[role.statements]]
+Sid = "ReadDataLake"
+Effect = "Allow"
+Action = ["s3:GetObject"]
+Resource = ["arn:aws:s3:::gfw-data-lake/*"]
