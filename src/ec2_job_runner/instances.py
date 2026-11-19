@@ -10,20 +10,20 @@ from datetime import UTC, datetime
 from .aws import UserError
 from .userdata import UBUNTU_AMI_PARAM
 
-PROFILE_TAG = "ec2-job-runner:profile"
+RECIPE_TAG = "ec2-job-runner:recipe"
 OWNER_TAG = "wri:owner"
 PROJECT_TAG = "wri:project"
 ACTIVE_STATES = ["pending", "running", "stopping"]
 
 
-def make_tags(profile_name: str, owner: str, project: str, now: datetime | None = None) -> list[dict]:
+def make_tags(recipe_name: str, owner: str, project: str, now: datetime | None = None) -> list[dict]:
     now = now or datetime.now(UTC)
     user = owner.split("@", 1)[0]
     return [
-        {"Key": "Name", "Value": f"{profile_name}-{user}-{now:%Y%m%d-%H%M}"},
+        {"Key": "Name", "Value": f"{recipe_name}-{user}-{now:%Y%m%d-%H%M}"},
         {"Key": OWNER_TAG, "Value": owner},
         {"Key": PROJECT_TAG, "Value": project},
-        {"Key": PROFILE_TAG, "Value": profile_name},
+        {"Key": RECIPE_TAG, "Value": recipe_name},
     ]
 
 
@@ -126,7 +126,7 @@ def wait_until_ready(session, instance_id: str, timeout: int = 600) -> None:
 class JobInstance:
     instance_id: str
     name: str
-    profile: str
+    recipe: str
     owner: str
     project: str
     instance_type: str
@@ -145,7 +145,7 @@ def _from_description(instance: dict) -> JobInstance:
     return JobInstance(
         instance_id=instance["InstanceId"],
         name=tags.get("Name", ""),
-        profile=tags.get(PROFILE_TAG, ""),
+        recipe=tags.get(RECIPE_TAG, ""),
         owner=tags.get(OWNER_TAG, ""),
         project=tags.get(PROJECT_TAG, ""),
         instance_type=instance["InstanceType"],
@@ -158,7 +158,7 @@ def _from_description(instance: dict) -> JobInstance:
 
 def find_job_instances(ec2, owner: str | None) -> list[JobInstance]:
     filters = [
-        {"Name": "tag-key", "Values": [PROFILE_TAG]},
+        {"Name": "tag-key", "Values": [RECIPE_TAG]},
         {"Name": "instance-state-name", "Values": ACTIVE_STATES},
     ]
     if owner:
@@ -176,6 +176,6 @@ def get_job_instance(ec2, instance_id: str) -> JobInstance:
     if not instances:
         raise UserError(f"No instance {instance_id}")
     job = _from_description(instances[0])
-    if not job.profile:
-        raise UserError(f"{instance_id} wasn't launched by ec2-job-runner (no {PROFILE_TAG} tag)")
+    if not job.recipe:
+        raise UserError(f"{instance_id} wasn't launched by ec2-job-runner (no {RECIPE_TAG} tag)")
     return job

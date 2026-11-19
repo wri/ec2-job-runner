@@ -38,18 +38,18 @@ Detach with `Ctrl-b d`; the job keeps running.
 
 | Command | What it does |
 |---|---|
-| `ec2-job launch PROFILE` | Launch an instance (asks spot or on-demand and the instance type, with prices) and connect |
-| `ec2-job run PROFILE [-- COMMAND]` | Same, and run a command in tmux (default: the profile's command) |
+| `ec2-job launch RECIPE` | Launch an instance (asks spot or on-demand and the instance type, with prices) and connect |
+| `ec2-job run RECIPE [-- COMMAND]` | Same, and run a command in tmux (default: the recipe's command) |
 | `ec2-job connect [INSTANCE]` | Connect to an instance's tmux session |
 | `ec2-job list [--all]` | List your running instances |
 | `ec2-job terminate [INSTANCE]` | Terminate an instance |
-| `ec2-job profiles` | List the built-in job profiles |
-| `ec2-job setup PROFILE` | Set up an account for a profile (admins) |
+| `ec2-job recipes` | List the built-in recipes |
+| `ec2-job setup RECIPE` | Set up an account for a recipe (admins) |
 
 Useful options for `launch` and `run`: `--spot` / `--on-demand`, `--type`, `--max-hours`, `--terminate-when-done`,
 `--env KEY=VALUE`, `--owner`, `--project`, `--no-connect`, `--yes`. Run `ec2-job <command> --help` for all of them.
 
-Instances are tagged `wri:owner` (your SSO email), `wri:project` (the profile's, or `--project`), and `Name`.
+Instances are tagged `wri:owner` (your SSO email), `wri:project` (the recipe's, or `--project`), and `Name`.
 
 ## Account setup (admins, once per account)
 
@@ -57,10 +57,10 @@ Instances are tagged `wri:owner` (your SSO email), `wri:project` (the profile's,
 ec2-job --aws-profile <admin-profile> setup hello-world
 ```
 
-1. **Network**, shared by all profiles: creates a small VPC with CloudFormation (stack `ec2-job-runner-network`:
+1. **Network**, shared by all recipes: creates a small VPC with CloudFormation (stack `ec2-job-runner-network`:
    public subnets in each zone, an S3 gateway endpoint, and a security group with no inbound rules), or uses public
    subnets in an existing VPC.
-2. **Instance profile** for the job profile: pick an existing one. Its role needs `AmazonSSMManagedInstanceCore`
+2. **Instance profile** for the recipe: pick an existing one. Its role needs `AmazonSSMManagedInstanceCore`
    plus whatever the jobs need (for example S3).
 3. Saves both to SSM parameters under `/ec2-job-runner/`, which users read.
 4. Prints the `iam:PassRole` statement to add to the users' permission set. AWS requires it to launch an instance
@@ -92,7 +92,7 @@ uv run pytest
 uv run ruff check . && uv run ruff format --check .
 ```
 
-## Profiles
+## Recipes
 
-A job profile is a TOML file in [src/ec2_job_runner/profiles](src/ec2_job_runner/profiles).
-[hello-world.toml](src/ec2_job_runner/profiles/hello-world.toml) is the template to copy.
+A recipe is a TOML file in [src/ec2_job_runner/recipes](src/ec2_job_runner/recipes).
+[hello-world.toml](src/ec2_job_runner/recipes/hello-world.toml) is the template to copy.

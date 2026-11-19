@@ -1,4 +1,4 @@
-# Minimal example profile. Copy this file to start a new one.
+# Minimal example recipe. Copy this file to start a new one.
 #
 # Tests the whole flow (SSO, instance profile, Session Manager, tmux, tags, auto-terminate)
 # in a few minutes for about a cent.
@@ -11,7 +11,7 @@ project_tag = "ec2-job-runner-hello-world"
 default_max_hours = 1
 arch = "amd64"
 
-# Groups of instance types to choose from. Profiles with more than one group (e.g. "small" and "full")
+# Groups of instance types to choose from. Recipes with more than one group (e.g. "small" and "full")
 # ask which group first.
 [instance.types]
 small = ["t3.micro", "t3.small", "t3a.micro", "t3a.small"]

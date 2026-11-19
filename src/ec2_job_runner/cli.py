@@ -11,7 +11,7 @@ from botocore.exceptions import ClientError, NoCredentialsError, TokenRetrievalE
 
 from . import __version__, ui
 from .aws import UserError, get_identity, make_session, owner_from_identity, validate_owner
-from .config import load_network, load_profile_config
+from .config import load_network, load_recipe_config
 from .connect import connect
 from .instances import (
     build_run_instances_request,
@@ -22,8 +22,8 @@ from .instances import (
     run_instance,
     wait_until_ready,
 )
-from .job_profiles import JobProfile, list_profiles, load_profile
 from .pricing import LaunchOption, build_options, offered_zones, safe_on_demand_prices, spot_prices
+from .recipe import Recipe, list_recipes, load_recipe
 from .userdata import render_user_data
 
 # --- Helpers ---------------------------------------------------------------------------------------------------
@@ -62,7 +62,7 @@ def _parse_env(pairs: list[str]) -> dict[str, str]:
     return env
 
 
-def _choose_instance(args, ec2, session, profile: JobProfile, network) -> LaunchOption:
+def _choose_instance(args, ec2, session, recipe: Recipe, network) -> LaunchOption:
     # Pricing model.
     if args.spot is None:
         args.spot = ui.select(
@@ -77,13 +77,13 @@ def _choose_instance(args, ec2, session, profile: JobProfile, network) -> Launch
     # Candidate instance types.
     if args.type:
         types = [args.type]
-    elif len(profile.instance_types) == 1:
-        types = next(iter(profile.instance_types.values()))
+    elif len(recipe.instance_types) == 1:
+        types = next(iter(recipe.instance_types.values()))
     else:
-        group = args.size or ui.select("Size:", list(profile.instance_types), "size (--size)")
-        if group not in profile.instance_types:
-            raise UserError(f"Unknown size {group!r}. Choose from: {', '.join(profile.instance_types)}")
-        types = profile.instance_types[group]
+        group = args.size or ui.select("Size:", list(recipe.instance_types), "size (--size)")
+        if group not in recipe.instance_types:
+            raise UserError(f"Unknown size {group!r}. Choose from: {', '.join(recipe.instance_types)}")
+        types = recipe.instance_types[group]
 
     zones = list(network.subnets)
     print("Looking up prices...", flush=True)
@@ -106,15 +106,15 @@ def _choose_instance(args, ec2, session, profile: JobProfile, network) -> Launch
 # --- Commands --------------------------------------------------------------------------------------------------
 
 
-def cmd_profiles(args) -> int:
-    for name in list_profiles():
-        profile = load_profile(name)
-        print(f"{name:<20} {profile.description}")
+def cmd_recipes(args) -> int:
+    for name in list_recipes():
+        recipe = load_recipe(name)
+        print(f"{name:<20} {recipe.description}")
     return 0
 
 
 def cmd_launch(args, command: str = "") -> int:
-    profile = load_profile(args.job_profile)
+    recipe = load_recipe(args.recipe)
     session = make_session(args.aws_profile, args.region)
     ec2 = session.client("ec2")
     ssm = session.client("ssm")
@@ -123,23 +123,23 @@ def cmd_launch(args, command: str = "") -> int:
     owner = validate_owner(args.owner) if args.owner else owner_from_identity(identity)
     if not owner:
         owner = validate_owner(ui.text("Owner email for the wri:owner tag:", "owner (--owner)"))
-    project = args.project or profile.project_tag
+    project = args.project or recipe.project_tag
 
     network = load_network(ssm)
-    account_config = load_profile_config(ssm, profile.name)
+    account_config = load_recipe_config(ssm, recipe.name)
     instance_profile = args.instance_profile or (account_config.instance_profile if account_config else None)
     if not instance_profile:
         raise UserError(
-            f"No instance profile is set up for {profile.name} in this account. "
-            f"An admin needs to run: ec2-job setup {profile.name} (or pass --instance-profile)."
+            f"No instance profile is set up for {recipe.name} in this account. "
+            f"An admin needs to run: ec2-job setup {recipe.name} (or pass --instance-profile)."
         )
 
-    option = _choose_instance(args, ec2, session, profile, network)
-    max_hours = args.max_hours or profile.default_max_hours
+    option = _choose_instance(args, ec2, session, recipe, network)
+    max_hours = args.max_hours or recipe.default_max_hours
     env = _parse_env(args.env)
 
     print()
-    print(f"  Profile:          {profile.name}")
+    print(f"  Recipe:           {recipe.name}")
     print(
         f"  Instance:         {option.instance_type} in {option.availability_zone}, "
         f"{'spot' if option.spot else 'on-demand'}, {_price(option.price)}"
@@ -158,23 +158,23 @@ def cmd_launch(args, command: str = "") -> int:
         return 1
 
     user_data = render_user_data(
-        profile_name=profile.name,
-        setup_script=profile.setup_script,
+        recipe_name=recipe.name,
+        setup_script=recipe.setup_script,
         command=command,
         env=env,
         max_hours=max_hours,
         terminate_when_done=args.terminate_when_done,
     )
     request = build_run_instances_request(
-        ami_id=latest_ubuntu_ami(ssm, profile.arch),
+        ami_id=latest_ubuntu_ami(ssm, recipe.arch),
         instance_type=option.instance_type,
         subnet_id=network.subnets[option.availability_zone],
         security_group_id=network.security_group_id,
         instance_profile=instance_profile,
         user_data=user_data,
         spot=option.spot,
-        tags=make_tags(profile.name, owner, project),
-        root_volume_gb=profile.root_volume_gb,
+        tags=make_tags(recipe.name, owner, project),
+        root_volume_gb=recipe.root_volume_gb,
     )
     instance_id = run_instance(ec2, request)
     print(f"Launched {instance_id}.")
@@ -187,10 +187,10 @@ def cmd_launch(args, command: str = "") -> int:
 
 
 def cmd_run(args) -> int:
-    profile = load_profile(args.job_profile)
-    command = command_to_script(args.command) or profile.default_command
+    recipe = load_recipe(args.recipe)
+    command = command_to_script(args.command) or recipe.default_command
     if not command:
-        raise UserError(f"No command given and the {profile.name} profile has no default command.")
+        raise UserError(f"No command given and the {recipe.name} recipe has no default command.")
     return cmd_launch(args, command=command)
 
 
@@ -221,12 +221,12 @@ def cmd_list(args) -> int:
         print("No running ec2-job-runner instances" + ("" if args.all else " owned by you (try --all)") + ".")
         return 0
     header = (
-        f"{'INSTANCE':<20} {'PROFILE':<16} {'TYPE':<14} {'PRICING':<9} {'STATE':<9} {'ZONE':<11} {'UPTIME':>7}  OWNER"
+        f"{'INSTANCE':<20} {'RECIPE':<16} {'TYPE':<14} {'PRICING':<9} {'STATE':<9} {'ZONE':<11} {'UPTIME':>7}  OWNER"
     )
     print(header)
     for i in instances:
         print(
-            f"{i.instance_id:<20} {i.profile:<16} {i.instance_type:<14} {'spot' if i.spot else 'on-demand':<9} "
+            f"{i.instance_id:<20} {i.recipe:<16} {i.instance_type:<14} {'spot' if i.spot else 'on-demand':<9} "
             f"{i.state:<9} {i.zone:<11} {i.uptime_hours:>6.1f}h  {i.owner}"
         )
     return 0
@@ -250,18 +250,18 @@ def cmd_terminate(args) -> int:
 def cmd_setup(args) -> int:
     from . import setup
 
-    profile = load_profile(args.job_profile)
+    recipe = load_recipe(args.recipe)
     session = make_session(args.aws_profile, args.region)
     identity = get_identity(session)
     owner = owner_from_identity(identity) or "unknown"
     print(
-        f"Setting up account {identity.account} ({session.region_name}) for the {profile.name} profile "
+        f"Setting up account {identity.account} ({session.region_name}) for the {recipe.name} recipe "
         f"as {identity.arn}.\n"
     )
     tags = [{"Key": "wri:owner", "Value": owner}, {"Key": "wri:project", "Value": "ec2-job-runner"}]
     setup.setup_network(session, args.reconfigure_network, tags, args.network, args.vpc_id)
-    config = setup.setup_profile(session, profile.name, args.instance_profile)
-    setup.print_next_steps(config, profile.name)
+    config = setup.setup_recipe(session, recipe.name, args.instance_profile)
+    setup.print_next_steps(config, recipe.name)
     return 0
 
 
@@ -283,15 +283,15 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="cmd", required=True, metavar="COMMAND")
 
     def launch_options(p: argparse.ArgumentParser) -> None:
-        p.add_argument("job_profile", metavar="PROFILE", help="job profile (see: ec2-job profiles)")
+        p.add_argument("recipe", metavar="RECIPE", help="recipe (see: ec2-job recipes)")
         pricing = p.add_mutually_exclusive_group()
         pricing.add_argument("--spot", dest="spot", action="store_true", default=None, help="use a spot instance")
         pricing.add_argument("--on-demand", dest="spot", action="store_false", help="use an on-demand instance")
         p.add_argument("--type", help="instance type (skips the price list)")
-        p.add_argument("--size", help="instance type group from the profile, e.g. small or full")
-        p.add_argument("--max-hours", type=float, help="terminate after this many hours (default: the profile's)")
+        p.add_argument("--size", help="instance type group from the recipe, e.g. small or full")
+        p.add_argument("--max-hours", type=float, help="terminate after this many hours (default: the recipe's)")
         p.add_argument("--owner", help="email for the wri:owner tag (default: your SSO email)")
-        p.add_argument("--project", help="value for the wri:project tag (default: the profile's)")
+        p.add_argument("--project", help="value for the wri:project tag (default: the recipe's)")
         p.add_argument("--instance-profile", help="instance profile name (default: the one setup recorded)")
         p.add_argument(
             "--env",
@@ -313,10 +313,10 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser(
         "run",
         parents=[aws_options],
-        usage="ec2-job run PROFILE [options] [-- COMMAND...]",
+        usage="ec2-job run RECIPE [options] [-- COMMAND...]",
         help="launch an instance and run a command in tmux",
         description="Launch an instance and run a command in tmux. Everything after -- is the command "
-        "(default: the profile's command). Example: ec2-job run hello-world --terminate-when-done -- echo hi",
+        "(default: the recipe's command). Example: ec2-job run hello-world --terminate-when-done -- echo hi",
     )
     launch_options(p)
     p.set_defaults(func=cmd_run)
@@ -334,11 +334,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-y", "--yes", action="store_true", help="don't ask for confirmation")
     p.set_defaults(func=cmd_terminate)
 
-    p = sub.add_parser("profiles", parents=[aws_options], help="list the built-in job profiles")
-    p.set_defaults(func=cmd_profiles)
+    p = sub.add_parser("recipes", parents=[aws_options], help="list the built-in recipes")
+    p.set_defaults(func=cmd_recipes)
 
-    p = sub.add_parser("setup", parents=[aws_options], help="set up an account for a profile (admins)")
-    p.add_argument("job_profile", metavar="PROFILE", help="job profile to set up")
+    p = sub.add_parser("setup", parents=[aws_options], help="set up an account for a recipe (admins)")
+    p.add_argument("recipe", metavar="RECIPE", help="recipe to set up")
     p.add_argument("--instance-profile", help="existing instance profile to use (default: pick from a list)")
     p.add_argument("--reconfigure-network", action="store_true", help="choose the network again")
     p.add_argument(

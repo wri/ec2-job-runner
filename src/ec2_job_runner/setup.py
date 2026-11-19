@@ -1,8 +1,8 @@
-"""`ec2-job setup`: one-time setup of an account for a profile (admin only).
+"""`ec2-job setup`: one-time setup of an account for a recipe (admin only).
 
-1. Network (shared by all profiles): create a small dedicated VPC with CloudFormation, or use public subnets in an
+1. Network (shared by all recipes): create a small dedicated VPC with CloudFormation, or use public subnets in an
    existing VPC plus a security group with no inbound rules.
-2. Instance profile for this job profile: choose an existing one.
+2. Instance profile for this recipe: choose an existing one.
 3. Record both in SSM parameters, which users read.
 4. Print the iam:PassRole statement the users' permission set needs.
 """
@@ -19,12 +19,12 @@ from .aws import UserError
 from .config import (
     NETWORK_PARAM,
     NetworkConfig,
-    ProfileAccountConfig,
-    load_profile_config,
-    profile_param,
+    RecipeAccountConfig,
+    load_recipe_config,
     read_param,
+    recipe_param,
     save_network,
-    save_profile_config,
+    save_recipe_config,
 )
 
 NETWORK_STACK = "ec2-job-runner-network"
@@ -292,8 +292,8 @@ def check_role(iam, role_name: str) -> list[str]:
     return []
 
 
-def pass_role_statement(role_arn: str, profile_name: str) -> dict:
-    sid = "EC2JobRunnerPassRole" + "".join(part.capitalize() for part in profile_name.split("-"))
+def pass_role_statement(role_arn: str, recipe_name: str) -> dict:
+    sid = "EC2JobRunnerPassRole" + "".join(part.capitalize() for part in recipe_name.split("-"))
     return {
         "Sid": sid,
         "Effect": "Allow",
@@ -303,12 +303,12 @@ def pass_role_statement(role_arn: str, profile_name: str) -> dict:
     }
 
 
-def setup_profile(session, profile_name: str, instance_profile: str | None) -> ProfileAccountConfig:
+def setup_recipe(session, recipe_name: str, instance_profile: str | None) -> RecipeAccountConfig:
     ssm = session.client("ssm")
     iam = session.client("iam")
-    current = load_profile_config(ssm, profile_name)
+    current = load_recipe_config(ssm, recipe_name)
     if current and not instance_profile:
-        print(f"The {profile_name} profile currently uses instance profile {current.instance_profile}.")
+        print(f"The {recipe_name} recipe currently uses instance profile {current.instance_profile}.")
         if ui.confirm("Keep it?", default=True):
             instance_profile = current.instance_profile
     chosen = choose_instance_profile(iam, instance_profile)
@@ -318,14 +318,14 @@ def setup_profile(session, profile_name: str, instance_profile: str | None) -> P
     role = roles[0]
     for warning in check_role(iam, role["RoleName"]):
         print(f"Warning: {warning}")
-    config = ProfileAccountConfig(instance_profile=chosen["InstanceProfileName"], role_arn=role["Arn"])
-    save_profile_config(ssm, profile_name, config)
-    print(f"Saved {profile_name} settings to {profile_param(profile_name)}: {asdict(config)}")
+    config = RecipeAccountConfig(instance_profile=chosen["InstanceProfileName"], role_arn=role["Arn"])
+    save_recipe_config(ssm, recipe_name, config)
+    print(f"Saved {recipe_name} settings to {recipe_param(recipe_name)}: {asdict(config)}")
     return config
 
 
-def print_next_steps(config: ProfileAccountConfig, profile_name: str) -> None:
-    statement = pass_role_statement(config.role_arn, profile_name)
+def print_next_steps(config: RecipeAccountConfig, recipe_name: str) -> None:
+    statement = pass_role_statement(config.role_arn, recipe_name)
     print(
         "\nNext step for an Identity Center admin: so users with a power-user permission set can launch with this\n"
         "instance profile, add this statement to their permission set's inline policy (AWS requires iam:PassRole\n"

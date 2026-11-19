@@ -14,7 +14,7 @@ def _decoded_blobs(user_data: str) -> list[str]:
 
 def _render(**overrides):
     kwargs = dict(
-        profile_name="hello-world",
+        recipe_name="hello-world",
         setup_script="",
         command="echo hello",
         env={"S3_TEST_BUCKET": "my bucket"},

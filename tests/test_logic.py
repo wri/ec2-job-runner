@@ -6,8 +6,8 @@ from ec2_job_runner.aws import Identity, UserError, owner_from_identity, validat
 from ec2_job_runner.cli import build_parser, command_to_script, parse_args
 from ec2_job_runner.connect import build_start_session_command
 from ec2_job_runner.instances import build_run_instances_request, make_tags
-from ec2_job_runner.job_profiles import list_profiles, load_profile
 from ec2_job_runner.pricing import build_options, parse_on_demand_price
+from ec2_job_runner.recipe import list_recipes, load_recipe
 from ec2_job_runner.setup import (
     network_from_stack_outputs,
     network_template,
@@ -46,29 +46,29 @@ def test_tags():
         "Name": "hello-world-jane.doe-20261118-0905",
         "wri:owner": "jane.doe@example.org",
         "wri:project": "proj",
-        "ec2-job-runner:profile": "hello-world",
+        "ec2-job-runner:recipe": "hello-world",
     }
 
 
-# --- Profiles ---
+# --- Recipes ---
 
 
-def test_builtin_profiles_load():
-    assert "hello-world" in list_profiles()
-    for name in list_profiles():
-        load_profile(name)
+def test_builtin_recipes_load():
+    assert "hello-world" in list_recipes()
+    for name in list_recipes():
+        load_recipe(name)
 
 
-def test_hello_world_profile():
-    profile = load_profile("hello-world")
-    assert profile.default_max_hours == 1
-    assert "t3.micro" in profile.all_instance_types
-    assert "aws sts get-caller-identity" in profile.default_command
+def test_hello_world_recipe():
+    recipe = load_recipe("hello-world")
+    assert recipe.default_max_hours == 1
+    assert "t3.micro" in recipe.all_instance_types
+    assert "aws sts get-caller-identity" in recipe.default_command
 
 
-def test_unknown_profile():
+def test_unknown_recipe():
     with pytest.raises(UserError):
-        load_profile("../etc/passwd")
+        load_recipe("../etc/passwd")
 
 
 # --- Launch request ---
@@ -80,7 +80,7 @@ def test_run_instances_request_spot():
         instance_type="t3.micro",
         subnet_id="subnet-1",
         security_group_id="sg-1",
-        instance_profile="my-profile",
+        instance_profile="my-recipe",
         user_data="#!/bin/bash",
         spot=True,
         tags=[{"Key": "a", "Value": "b"}],
@@ -93,7 +93,7 @@ def test_run_instances_request_spot():
     assert request["InstanceInitiatedShutdownBehavior"] == "terminate"
     assert request["InstanceMarketOptions"]["SpotOptions"]["SpotInstanceType"] == "one-time"
     assert request["NetworkInterfaces"][0]["AssociatePublicIpAddress"] is True
-    assert request["IamInstanceProfile"] == {"Name": "my-profile"}
+    assert request["IamInstanceProfile"] == {"Name": "my-recipe"}
     assert "BlockDeviceMappings" not in request
 
 
@@ -224,10 +224,10 @@ def test_pass_role_statement():
 def test_run_command_parsing(argv, expected):
     args = parse_args(argv)
     assert args.command == expected
-    assert args.job_profile == "hello-world"
+    assert args.recipe == "hello-world"
 
 
-def test_run_options_after_profile():
+def test_run_options_after_recipe():
     args = parse_args(["run", "hello-world", "--terminate-when-done", "--spot", "--", "echo"])
     assert args.terminate_when_done is True
     assert args.spot is True

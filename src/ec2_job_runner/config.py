@@ -16,8 +16,8 @@ PARAM_PREFIX = "/ec2-job-runner"
 NETWORK_PARAM = f"{PARAM_PREFIX}/network"
 
 
-def profile_param(profile_name: str) -> str:
-    return f"{PARAM_PREFIX}/profiles/{profile_name}"
+def recipe_param(recipe_name: str) -> str:
+    return f"{PARAM_PREFIX}/recipes/{recipe_name}"
 
 
 @dataclass
@@ -29,7 +29,7 @@ class NetworkConfig:
 
 
 @dataclass
-class ProfileAccountConfig:
+class RecipeAccountConfig:
     instance_profile: str
     role_arn: str | None = None
     extra: dict = field(default_factory=dict)
@@ -69,15 +69,15 @@ def save_network(ssm, network: NetworkConfig) -> None:
     write_param(ssm, NETWORK_PARAM, asdict(network), "ec2-job-runner network settings (written by ec2-job setup)")
 
 
-def load_profile_config(ssm, profile_name: str) -> ProfileAccountConfig | None:
-    data = read_param(ssm, profile_param(profile_name))
-    return ProfileAccountConfig(**data) if data is not None else None
+def load_recipe_config(ssm, recipe_name: str) -> RecipeAccountConfig | None:
+    data = read_param(ssm, recipe_param(recipe_name))
+    return RecipeAccountConfig(**data) if data is not None else None
 
 
-def save_profile_config(ssm, profile_name: str, config: ProfileAccountConfig) -> None:
+def save_recipe_config(ssm, recipe_name: str, config: RecipeAccountConfig) -> None:
     write_param(
         ssm,
-        profile_param(profile_name),
+        recipe_param(recipe_name),
         asdict(config),
-        f"ec2-job-runner settings for the {profile_name} profile (written by ec2-job setup)",
+        f"ec2-job-runner settings for the {recipe_name} recipe (written by ec2-job setup)",
     )
