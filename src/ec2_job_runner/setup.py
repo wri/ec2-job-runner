@@ -10,9 +10,6 @@
 from __future__ import annotations
 
 import json
-from dataclasses import asdict
-
-import questionary
 
 from . import ui
 from .aws import UserError
@@ -143,12 +140,13 @@ def create_network_stack(session, tags: list[dict]) -> NetworkConfig:
     cfn = session.client("cloudformation")
     try:
         stack = cfn.describe_stacks(StackName=NETWORK_STACK)["Stacks"][0]
-        print(f"Using the existing {NETWORK_STACK} stack ({stack['StackStatus']}).")
+        ui.info(f"  Using the existing {NETWORK_STACK} stack ({stack['StackStatus']}).")
     except cfn.exceptions.ClientError:
         zones = available_zones(session.client("ec2"))
-        print(f"Creating CloudFormation stack {NETWORK_STACK} with public subnets in {', '.join(zones)}...")
         cfn.create_stack(StackName=NETWORK_STACK, TemplateBody=json.dumps(network_template(zones)), Tags=tags)
-        cfn.get_waiter("stack_create_complete").wait(StackName=NETWORK_STACK)
+        with ui.status(f"Creating CloudFormation stack {NETWORK_STACK} with public subnets in {', '.join(zones)}..."):
+            cfn.get_waiter("stack_create_complete").wait(StackName=NETWORK_STACK)
+        ui.info(f"  Created stack {NETWORK_STACK}.")
         stack = cfn.describe_stacks(StackName=NETWORK_STACK)["Stacks"][0]
     if not stack["StackStatus"].endswith("_COMPLETE") or "ROLLBACK" in stack["StackStatus"]:
         raise UserError(f"Stack {NETWORK_STACK} is in state {stack['StackStatus']}; fix or delete it and rerun setup.")
@@ -194,14 +192,13 @@ def choose_existing_network(ec2, tags: list[dict], vpc_id: str | None = None) ->
         by_vpc.setdefault(subnet["VpcId"], {}).setdefault(subnet["AvailabilityZone"], subnet["SubnetId"])
     if not by_vpc:
         raise UserError("No VPC in this account has public subnets. Choose the option to create one instead.")
-    choices = [
-        questionary.Choice(f"{vpc_id} {_name(vpcs[vpc_id])} ({len(zs)} zones: {', '.join(sorted(zs))})", vpc_id)
-        for vpc_id, zs in sorted(by_vpc.items(), key=lambda kv: -len(kv[1]))
-    ]
-    if vpc_id is None:
-        vpc_id = ui.select("Which VPC?", choices, "VPC (--vpc-id)")
-    elif vpc_id not in by_vpc:
+    if vpc_id is not None and vpc_id not in by_vpc:
         raise UserError(f"{vpc_id} has no public subnets (a route to an internet gateway).")
+    choices = [
+        (f"{v} {_name(vpcs[v])} ({len(zs)} zones: {', '.join(sorted(zs))})", v)
+        for v, zs in sorted(by_vpc.items(), key=lambda kv: -len(kv[1]))
+    ]
+    vpc_id = ui.resolve_choice("VPC", vpc_id, choices, flag="--vpc-id")
     subnet_map = dict(sorted(by_vpc[vpc_id].items()))
 
     groups = ec2.describe_security_groups(
@@ -210,7 +207,9 @@ def choose_existing_network(ec2, tags: list[dict], vpc_id: str | None = None) ->
     if groups:
         group_id = groups[0]["GroupId"]
         if groups[0].get("IpPermissions"):
-            print(f"Warning: existing security group {group_id} has inbound rules; ec2-job-runner doesn't need any.")
+            ui.warn(f"Existing security group {group_id} has inbound rules; ec2-job-runner doesn't need any.")
+        else:
+            ui.note("Security group", group_id, "existing")
     else:
         group_id = ec2.create_security_group(
             GroupName=SECURITY_GROUP_NAME,
@@ -220,40 +219,42 @@ def choose_existing_network(ec2, tags: list[dict], vpc_id: str | None = None) ->
                 {"ResourceType": "security-group", "Tags": tags + [{"Key": "Name", "Value": "ec2-job-runner"}]}
             ],
         )["GroupId"]
-        print(f"Created security group {group_id} (no inbound rules).")
+        ui.note("Security group", group_id, "created; no inbound rules")
     return NetworkConfig(vpc_id=vpc_id, security_group_id=group_id, subnets=subnet_map)
+
+
+NETWORK_CHOICES = [
+    ("Create a dedicated VPC with CloudFormation (recommended)", "create"),
+    ("Use public subnets in an existing VPC", "existing"),
+]
 
 
 def setup_network(
     session, reconfigure: bool, tags: list[dict], choice: str | None = None, vpc_id: str | None = None
-) -> NetworkConfig:
+) -> tuple[NetworkConfig, bool]:
+    """Returns the network settings and whether they were (re)configured in this run."""
+    ui.heading("Network")
     ssm = session.client("ssm")
     existing = read_param(ssm, NETWORK_PARAM)
     if existing and not reconfigure:
         network = NetworkConfig(**existing)
-        print(
-            f"Network already set up: {network.vpc_id}, security group {network.security_group_id}, "
-            f"zones {', '.join(network.subnets)}. (Use --reconfigure-network to change it.)"
+        ui.note(
+            "Network",
+            f"{network.vpc_id}, security group {network.security_group_id}, zones {', '.join(network.subnets)}",
+            "already set up; change with --reconfigure-network",
         )
-        return network
+        return network, False
     if vpc_id and not choice:
         choice = "existing"
-    choice = choice or ui.select(
-        "Network for job instances:",
-        [
-            questionary.Choice("Create a dedicated VPC with CloudFormation (recommended)", "create"),
-            questionary.Choice("Use public subnets in an existing VPC", "existing"),
-        ],
-        "network (--network create or --network existing)",
-    )
+    choice = ui.resolve_choice("Network", choice, NETWORK_CHOICES, flag="--network")
     network = (
         create_network_stack(session, tags)
         if choice == "create"
         else choose_existing_network(session.client("ec2"), tags, vpc_id)
     )
     save_network(ssm, network)
-    print(f"Saved network settings to {NETWORK_PARAM}.")
-    return network
+    ui.info(f"  Saved network settings to {NETWORK_PARAM}.")
+    return network, True
 
 
 # --- Instance profile --------------------------------------------------------------------------------------
@@ -266,9 +267,13 @@ def describe_instance_profile(iam, name: str) -> dict:
         raise UserError(f"No instance profile named {name!r} in this account.") from e
 
 
-def choose_instance_profile(iam, given: str | None) -> dict:
-    if given:
-        return describe_instance_profile(iam, given)
+def choose_instance_profile(iam, given: str | None, recorded: str | None = None) -> dict:
+    """The --instance-profile value, else the one recorded at the last setup, else pick from the account's list."""
+    if given or recorded:
+        name = ui.resolve_text(
+            "Instance profile", given, flag="--instance-profile", default=recorded, default_reason="recorded by setup"
+        )
+        return describe_instance_profile(iam, name)
     names = sorted(
         p["InstanceProfileName"]
         for page in iam.get_paginator("list_instance_profiles").paginate()
@@ -276,8 +281,11 @@ def choose_instance_profile(iam, given: str | None) -> dict:
     )
     if not names:
         raise UserError("No instance profiles in this account. Create one, then rerun setup.")
-    print(f"{len(names)} instance profiles in this account. Type to search; Tab completes.")
+    if not ui.can_ask():
+        raise UserError("Choose an instance profile with --instance-profile.")
+    ui.info(f"  {len(names)} instance profiles in this account. Type to search; Tab completes.")
     name = ui.autocomplete("Instance profile:", names, "instance profile (--instance-profile)")
+    ui.note("Instance profile", name, "chosen; next time use --instance-profile")
     return describe_instance_profile(iam, name)
 
 
@@ -304,32 +312,31 @@ def pass_role_statement(role_arn: str, recipe_name: str) -> dict:
 
 
 def setup_recipe(session, recipe_name: str, instance_profile: str | None) -> RecipeAccountConfig:
+    ui.heading(f"Instance profile for {recipe_name}")
     ssm = session.client("ssm")
     iam = session.client("iam")
     current = load_recipe_config(ssm, recipe_name)
-    if current and not instance_profile:
-        print(f"The {recipe_name} recipe currently uses instance profile {current.instance_profile}.")
-        if ui.confirm("Keep it?", default=True):
-            instance_profile = current.instance_profile
-    chosen = choose_instance_profile(iam, instance_profile)
+    chosen = choose_instance_profile(iam, instance_profile, current.instance_profile if current else None)
     roles = chosen.get("Roles", [])
     if not roles:
         raise UserError(f"Instance profile {chosen['InstanceProfileName']} has no role.")
     role = roles[0]
+    ui.note("Role", role["Arn"])
     for warning in check_role(iam, role["RoleName"]):
-        print(f"Warning: {warning}")
+        ui.warn(warning)
     config = RecipeAccountConfig(instance_profile=chosen["InstanceProfileName"], role_arn=role["Arn"])
     save_recipe_config(ssm, recipe_name, config)
-    print(f"Saved {recipe_name} settings to {recipe_param(recipe_name)}: {asdict(config)}")
+    ui.info(f"  Saved {recipe_name} settings to {recipe_param(recipe_name)}.")
     return config
 
 
 def print_next_steps(config: RecipeAccountConfig, recipe_name: str) -> None:
     statement = pass_role_statement(config.role_arn, recipe_name)
+    ui.heading("Next step")
     print(
-        "\nNext step for an Identity Center admin: so users with a power-user permission set can launch with this\n"
-        "instance profile, add this statement to their permission set's inline policy (AWS requires iam:PassRole\n"
-        "to attach a role to an instance; it doesn't let them read or change IAM):\n"
+        "So users with a power-user permission set can launch with this instance profile, an Identity Center\n"
+        "admin needs to add this statement to the permission set's inline policy. AWS requires iam:PassRole to\n"
+        "attach a role to an instance; it doesn't let users read or change IAM.\n"
     )
     print(json.dumps(statement, indent=2))
     print(
