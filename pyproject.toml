@@ -1,0 +1,32 @@
+[project]
+name = "ec2-job-runner"
+version = "0.1.0"
+description = "Launch, connect to and run jobs on EC2 instances, using AWS SSO for people and instance profiles for machines"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "boto3>=1.35",
+    "questionary>=2.0",
+]
+
+[project.scripts]
+ec2-job = "ec2_job_runner.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "ruff>=0.8",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
