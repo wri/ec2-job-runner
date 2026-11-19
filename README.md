@@ -66,6 +66,26 @@ ec2-job --aws-profile <admin-profile> setup hello-world
 4. Prints the `iam:PassRole` statement to add to the users' permission set. AWS requires it to launch an instance
    with a role; it doesn't let users read or change IAM.
 
+## Development
+
+Clone the repo and install it as an editable tool, so `ec2-job` is on your PATH and picks up code changes
+immediately:
+
+```
+git clone https://github.com/wri/ec2-job-runner
+uv tool install -e ./ec2-job-runner
+```
+
+Rerun with `--reinstall` if dependencies or the command name change. Uninstall with
+`uv tool uninstall ec2-job-runner`.
+
+Run the tests and linter from the repo folder:
+
+```
+uv run pytest
+uv run ruff check . && uv run ruff format --check .
+```
+
 ## Profiles
 
 A job profile is a TOML file in [src/ec2_job_runner/profiles](src/ec2_job_runner/profiles).
