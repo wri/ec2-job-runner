@@ -233,8 +233,18 @@ NETWORK_CHOICES = [
 ]
 
 
+def saved(what: str, param: str, account: str, region: str) -> None:
+    where = f"account {account}, {region}" if account else region
+    ui.info(f"  Saved the {what} to SSM Parameter Store in {where}: [bold]{param}[/bold]")
+
+
 def setup_network(
-    session, reconfigure: bool, tags: list[dict], choice: str | None = None, vpc_id: str | None = None
+    session,
+    reconfigure: bool,
+    tags: list[dict],
+    choice: str | None = None,
+    vpc_id: str | None = None,
+    account: str = "",
 ) -> tuple[NetworkConfig, bool]:
     """Returns the network settings and whether they were (re)configured in this run."""
     ui.heading("Network")
@@ -245,7 +255,7 @@ def setup_network(
         ui.note(
             "Network",
             f"{network.vpc_id}, security group {network.security_group_id}, zones {', '.join(network.subnets)}",
-            "saved; change with --reconfigure-network",
+            f"saved in {NETWORK_PARAM}; change with --reconfigure-network",
         )
         return network, False
     if vpc_id and not choice:
@@ -257,7 +267,7 @@ def setup_network(
         else choose_existing_network(session.client("ec2"), tags, vpc_id)
     )
     save_network(ssm, network)
-    ui.info(f"  Saved network settings to {NETWORK_PARAM}.")
+    saved("network settings (shared by all recipes)", NETWORK_PARAM, account, session.region_name)
     return network, True
 
 
@@ -379,11 +389,15 @@ def describe_instance_profile(iam, name: str) -> dict:
         raise UserError(f"No instance profile named {name!r} in this account.") from e
 
 
-def choose_instance_profile(iam, given: str | None, recorded: str | None = None) -> dict:
+def choose_instance_profile(iam, given: str | None, recorded: str | None = None, recorded_in: str = "") -> dict:
     """The --instance-profile value, else the one recorded at the last setup, else pick from the account's list."""
     if given or recorded:
         name = ui.resolve_text(
-            "Instance profile", given, flag="--instance-profile", default=recorded, default_reason="recorded by setup"
+            "Instance profile",
+            given,
+            flag="--instance-profile",
+            default=recorded,
+            default_reason=f"saved in {recorded_in}",
         )
         return describe_instance_profile(iam, name)
     names = sorted(
@@ -437,6 +451,7 @@ def setup_recipe(
     create: bool,
     tags: list[dict],
     ignore_saved: bool = False,
+    account: str = "",
 ) -> RecipeAccountConfig:
     ui.heading(f"Instance profile for {recipe_name}")
     ssm = session.client("ssm")
@@ -455,7 +470,7 @@ def setup_recipe(
         ui.note("Instance profile", name, f"in stack {stack_name}; Session Manager access only")
         chosen = describe_instance_profile(iam, name)
     else:
-        chosen = choose_instance_profile(iam, instance_profile, recorded)
+        chosen = choose_instance_profile(iam, instance_profile, recorded, recipe_param(recipe_name))
         if current and current.stack_name and chosen["InstanceProfileName"] == current.instance_profile:
             stack_name = current.stack_name
     roles = chosen.get("Roles", [])
@@ -469,7 +484,7 @@ def setup_recipe(
         instance_profile=chosen["InstanceProfileName"], role_arn=role["Arn"], stack_name=stack_name
     )
     save_recipe_config(ssm, recipe_name, config)
-    ui.info(f"  Saved {recipe_name} settings to {recipe_param(recipe_name)}.")
+    saved(f"{recipe_name} settings", recipe_param(recipe_name), account, session.region_name)
     return config
 
 

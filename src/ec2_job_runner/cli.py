@@ -19,7 +19,7 @@ from rich.table import Table
 
 from . import __version__, ui
 from .aws import UserError, get_identity, make_session, owner_from_identity, validate_owner
-from .config import load_network, load_recipe_config
+from .config import load_network, load_recipe_config, recipe_param
 from .connect import connect
 from .instances import (
     build_run_instances_request,
@@ -215,7 +215,7 @@ def cmd_launch(args, command: str = "", command_source: str = "") -> int:
         args.instance_profile,
         flag="--instance-profile",
         default=recorded_profile,
-        default_reason="recorded by setup",
+        default_reason=f"saved in {recipe_param(recipe.name)}",
     )
 
     option = _choose_instance(args, ec2, session, recipe, network)
@@ -389,10 +389,21 @@ def cmd_setup(args) -> int:
     if args.reconfigure:
         ui.note("Saved settings", "ignored; asking again and replacing them", "--reconfigure")
     network, configured = setup.setup_network(
-        session, args.reconfigure or args.reconfigure_network, tags, args.network, args.vpc_id
+        session,
+        args.reconfigure or args.reconfigure_network,
+        tags,
+        args.network,
+        args.vpc_id,
+        account=identity.account_label,
     )
     config = setup.setup_recipe(
-        session, recipe.name, args.instance_profile, args.create_instance_profile, tags, ignore_saved=args.reconfigure
+        session,
+        recipe.name,
+        args.instance_profile,
+        args.create_instance_profile,
+        tags,
+        ignore_saved=args.reconfigure,
+        account=identity.account_label,
     )
     setup.print_next_steps(config, recipe.name)
 
