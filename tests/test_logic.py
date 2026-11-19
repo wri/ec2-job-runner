@@ -1,0 +1,249 @@
+from datetime import UTC, datetime
+
+import pytest
+
+from ec2_job_runner.aws import Identity, UserError, owner_from_identity, validate_owner
+from ec2_job_runner.cli import build_parser, command_to_script, parse_args
+from ec2_job_runner.connect import build_start_session_command
+from ec2_job_runner.instances import build_run_instances_request, make_tags
+from ec2_job_runner.job_profiles import list_profiles, load_profile
+from ec2_job_runner.pricing import build_options, parse_on_demand_price
+from ec2_job_runner.setup import (
+    network_from_stack_outputs,
+    network_template,
+    pass_role_statement,
+    public_subnets,
+)
+
+SSO_ARN = "arn:aws:sts::111111111111:assumed-role/AWSReservedSSO_LandResearchUser_abc/Jane.Doe@example.org"
+
+
+# --- Identity and tags ---
+
+
+def test_owner_from_sso_session():
+    assert owner_from_identity(Identity("111111111111", SSO_ARN)) == "jane.doe@example.org"
+
+
+def test_owner_not_email():
+    arn = "arn:aws:sts::111111111111:assumed-role/SomeRole/botocore-session-1"
+    assert owner_from_identity(Identity("111111111111", arn)) is None
+    assert owner_from_identity(Identity("111111111111", "arn:aws:iam::111111111111:user/bob")) is None
+
+
+def test_validate_owner():
+    assert validate_owner(" Jane.Doe@Example.org ") == "jane.doe@example.org"
+    with pytest.raises(UserError):
+        validate_owner("jane")
+
+
+def test_tags():
+    tags = {
+        t["Key"]: t["Value"]
+        for t in make_tags("hello-world", "jane.doe@example.org", "proj", now=datetime(2026, 11, 18, 9, 5, tzinfo=UTC))
+    }
+    assert tags == {
+        "Name": "hello-world-jane.doe-20261118-0905",
+        "wri:owner": "jane.doe@example.org",
+        "wri:project": "proj",
+        "ec2-job-runner:profile": "hello-world",
+    }
+
+
+# --- Profiles ---
+
+
+def test_builtin_profiles_load():
+    assert "hello-world" in list_profiles()
+    for name in list_profiles():
+        load_profile(name)
+
+
+def test_hello_world_profile():
+    profile = load_profile("hello-world")
+    assert profile.default_max_hours == 1
+    assert "t3.micro" in profile.all_instance_types
+    assert "aws sts get-caller-identity" in profile.default_command
+
+
+def test_unknown_profile():
+    with pytest.raises(UserError):
+        load_profile("../etc/passwd")
+
+
+# --- Launch request ---
+
+
+def test_run_instances_request_spot():
+    request = build_run_instances_request(
+        ami_id="ami-1",
+        instance_type="t3.micro",
+        subnet_id="subnet-1",
+        security_group_id="sg-1",
+        instance_profile="my-profile",
+        user_data="#!/bin/bash",
+        spot=True,
+        tags=[{"Key": "a", "Value": "b"}],
+    )
+    assert request["MetadataOptions"] == {
+        "HttpTokens": "required",
+        "HttpPutResponseHopLimit": 2,
+        "HttpEndpoint": "enabled",
+    }
+    assert request["InstanceInitiatedShutdownBehavior"] == "terminate"
+    assert request["InstanceMarketOptions"]["SpotOptions"]["SpotInstanceType"] == "one-time"
+    assert request["NetworkInterfaces"][0]["AssociatePublicIpAddress"] is True
+    assert request["IamInstanceProfile"] == {"Name": "my-profile"}
+    assert "BlockDeviceMappings" not in request
+
+
+def test_run_instances_request_on_demand_with_root_volume():
+    request = build_run_instances_request(
+        ami_id="ami-1",
+        instance_type="r5d.xlarge",
+        subnet_id="subnet-1",
+        security_group_id="sg-1",
+        instance_profile="p",
+        user_data="",
+        spot=False,
+        tags=[],
+        root_volume_gb=50,
+    )
+    assert "InstanceMarketOptions" not in request
+    assert request["BlockDeviceMappings"][0]["Ebs"]["VolumeSize"] == 50
+
+
+def test_start_session_command():
+    command = build_start_session_command("i-123", "us-east-1", "land")
+    assert command[:5] == ["aws", "ssm", "start-session", "--target", "i-123"]
+    assert '"sudo -iu ubuntu tmux new-session -A -s job"' in command[command.index("--parameters") + 1]
+    assert command[-2:] == ["--profile", "land"]
+
+
+# --- Pricing ---
+
+
+def test_parse_on_demand_price():
+    product = {"terms": {"OnDemand": {"x": {"priceDimensions": {"y": {"pricePerUnit": {"USD": "0.0104000000"}}}}}}}
+    assert parse_on_demand_price(product) == pytest.approx(0.0104)
+    assert parse_on_demand_price({"terms": {}}) is None
+
+
+def test_build_options_spot_picks_cheapest_zone():
+    options = build_options(
+        ["t3.micro", "t3.small"],
+        spot=True,
+        zones_by_type={"t3.micro": ["us-east-1a", "us-east-1b"], "t3.small": ["us-east-1a"]},
+        on_demand={"t3.micro": 0.0104, "t3.small": 0.0208},
+        spot_by_type_zone={
+            ("t3.micro", "us-east-1a"): 0.004,
+            ("t3.micro", "us-east-1b"): 0.003,
+            ("t3.small", "us-east-1a"): 0.007,
+        },
+    )
+    assert [(o.instance_type, o.availability_zone, o.price) for o in options] == [
+        ("t3.micro", "us-east-1b", 0.003),
+        ("t3.small", "us-east-1a", 0.007),
+    ]
+    assert options[0].savings == pytest.approx(1 - 0.003 / 0.0104)
+
+
+def test_build_options_on_demand_skips_unoffered_types():
+    options = build_options(
+        ["t3.micro", "x9.huge"],
+        spot=False,
+        zones_by_type={"t3.micro": ["us-east-1c", "us-east-1d"], "x9.huge": []},
+        on_demand={"t3.micro": 0.0104},
+        spot_by_type_zone={},
+    )
+    assert [(o.instance_type, o.availability_zone, o.price) for o in options] == [("t3.micro", "us-east-1c", 0.0104)]
+
+
+# --- Setup ---
+
+
+def test_network_template_and_outputs():
+    template = network_template(["us-east-1a", "us-east-1b"])
+    resources = template["Resources"]
+    assert resources["Subnet1"]["Properties"]["CidrBlock"] == "10.42.16.0/20"
+    assert resources["SecurityGroup"]["Properties"].get("SecurityGroupIngress") is None
+    outputs = [
+        {"OutputKey": "VpcId", "OutputValue": "vpc-1"},
+        {"OutputKey": "SecurityGroupId", "OutputValue": "sg-1"},
+        {"OutputKey": "Subnet0", "OutputValue": "subnet-a", "Description": "us-east-1a"},
+        {"OutputKey": "Subnet1", "OutputValue": "subnet-b", "Description": "us-east-1b"},
+    ]
+    network = network_from_stack_outputs(outputs)
+    assert network.subnets == {"us-east-1a": "subnet-a", "us-east-1b": "subnet-b"}
+    assert network.security_group_id == "sg-1"
+
+
+def test_public_subnets_uses_explicit_then_main_table():
+    subnets = [
+        {"SubnetId": "s-explicit-public", "VpcId": "v1"},
+        {"SubnetId": "s-explicit-private", "VpcId": "v1"},
+        {"SubnetId": "s-main", "VpcId": "v1"},
+    ]
+    tables = [
+        {
+            "VpcId": "v1",
+            "Associations": [{"Main": True}],
+            "Routes": [{"DestinationCidrBlock": "0.0.0.0/0", "GatewayId": "igw-1"}],
+        },
+        {
+            "VpcId": "v1",
+            "Associations": [{"SubnetId": "s-explicit-public"}],
+            "Routes": [{"DestinationCidrBlock": "0.0.0.0/0", "GatewayId": "igw-1"}],
+        },
+        {
+            "VpcId": "v1",
+            "Associations": [{"SubnetId": "s-explicit-private"}],
+            "Routes": [{"DestinationCidrBlock": "0.0.0.0/0", "NatGatewayId": "nat-1"}],
+        },
+    ]
+    assert [s["SubnetId"] for s in public_subnets(subnets, tables)] == ["s-explicit-public", "s-main"]
+
+
+def test_pass_role_statement():
+    statement = pass_role_statement("arn:aws:iam::111111111111:role/r", "hello-world")
+    assert statement["Sid"] == "EC2JobRunnerPassRoleHelloWorld"
+    assert statement["Condition"] == {"StringEquals": {"iam:PassedToService": "ec2.amazonaws.com"}}
+
+
+# --- CLI parsing ---
+
+
+@pytest.mark.parametrize(
+    "argv, expected",
+    [
+        (["run", "hello-world", "--terminate-when-done", "--", "echo", "a b"], ["echo", "a b"]),
+        (["run", "hello-world", "--", "cd x && make"], ["cd x && make"]),
+        (["run", "hello-world"], []),
+    ],
+)
+def test_run_command_parsing(argv, expected):
+    args = parse_args(argv)
+    assert args.command == expected
+    assert args.job_profile == "hello-world"
+
+
+def test_run_options_after_profile():
+    args = parse_args(["run", "hello-world", "--terminate-when-done", "--spot", "--", "echo"])
+    assert args.terminate_when_done is True
+    assert args.spot is True
+
+
+def test_command_only_for_run():
+    with pytest.raises(SystemExit):
+        parse_args(["launch", "hello-world", "--", "echo"])
+
+
+def test_command_to_script():
+    assert command_to_script(["echo", "a b"]) == "echo 'a b'"
+    assert command_to_script(["cd x && make"]) == "cd x && make"
+    assert command_to_script([]) == ""
+
+
+def test_aws_profile_before_or_after_subcommand():
+    assert build_parser().parse_args(["--aws-profile", "land", "list"]).aws_profile == "land"
+    assert build_parser().parse_args(["list", "--aws-profile", "land"]).aws_profile == "land"
