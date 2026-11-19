@@ -4,10 +4,10 @@ import pytest
 from botocore.exceptions import ClientError
 
 from ec2_job_runner.aws import Identity, UserError, owner_from_identity, validate_owner
-from ec2_job_runner.cli import build_parser, command_to_script, parse_args
+from ec2_job_runner.cli import build_parser, command_to_script, launch_in_zones, parse_args
 from ec2_job_runner.connect import build_start_session_command
 from ec2_job_runner.instances import build_run_instances_request, make_tags
-from ec2_job_runner.pricing import build_options, parse_on_demand_price
+from ec2_job_runner.pricing import LaunchOption, build_options, parse_on_demand_price, zone_order
 from ec2_job_runner.recipe import list_recipes, load_recipe
 from ec2_job_runner.setup import (
     bucket_policy_statements,
@@ -180,6 +180,49 @@ def test_build_options_on_demand_skips_unoffered_types():
 
 
 # --- Setup ---
+
+
+def test_zone_order_starts_with_chosen_zone_then_cheapest():
+    option = LaunchOption("r5ad.xlarge", "us-east-1a", True, 0.05, 0.3)
+    spot = {
+        ("r5ad.xlarge", "us-east-1a"): 0.05,
+        ("r5ad.xlarge", "us-east-1b"): 0.08,
+        ("r5ad.xlarge", "us-east-1c"): 0.06,
+    }
+    zones = ["us-east-1a", "us-east-1b", "us-east-1c", "us-east-1d"]
+    assert zone_order(option, zones, spot) == [
+        ("us-east-1a", 0.05),
+        ("us-east-1c", 0.06),
+        ("us-east-1b", 0.08),
+        ("us-east-1d", None),
+    ]
+    on_demand = LaunchOption("r5ad.xlarge", "us-east-1b", False, 0.3, 0.3)
+    assert zone_order(on_demand, ["us-east-1a", "us-east-1b"], {}) == [("us-east-1b", 0.3), ("us-east-1a", 0.3)]
+
+
+class FakeEc2:
+    """run_instances with no capacity in some zones (identified by subnet)."""
+
+    def __init__(self, full: set[str]):
+        self.full, self.tried = full, []
+
+    def run_instances(self, SubnetId, **kw):
+        self.tried.append(SubnetId)
+        if SubnetId in self.full:
+            error = {"Code": "InsufficientInstanceCapacity", "Message": "none"}
+            raise ClientError({"Error": error}, "RunInstances")
+        return {"Instances": [{"InstanceId": f"i-{SubnetId}"}]}
+
+
+def test_launch_falls_back_to_other_zones(capsys):
+    option = LaunchOption("r5ad.xlarge", "a", True, 0.05, 0.3)
+    zones = [("a", 0.05), ("b", 0.06), ("c", None)]
+    ec2 = FakeEc2(full={"a"})
+    assert launch_in_zones(ec2, option, zones, lambda z: {"SubnetId": z}) == "i-b"
+    assert ec2.tried == ["a", "b"]
+    assert "No r5ad.xlarge capacity in a right now. Trying b ($0.0600/h)." in capsys.readouterr().out
+    with pytest.raises(UserError, match="No spot r5ad.xlarge capacity in any of this account's zones \\(a, b, c\\)"):
+        launch_in_zones(FakeEc2(full={"a", "b", "c"}), option, zones, lambda z: {"SubnetId": z})
 
 
 def test_network_template_and_outputs():

@@ -86,6 +86,10 @@ def build_run_instances_request(
     return request
 
 
+class NoCapacity(UserError):
+    """AWS has none of the instance type free in the zone right now (InsufficientInstanceCapacity)."""
+
+
 def run_instance(ec2, request: dict) -> str:
     from botocore.exceptions import ClientError
 
@@ -94,7 +98,9 @@ def run_instance(ec2, request: dict) -> str:
     except ClientError as e:
         code = e.response["Error"]["Code"]
         message = e.response["Error"]["Message"]
-        if code in {"InsufficientInstanceCapacity", "SpotMaxPriceTooLow", "MaxSpotInstanceCountExceeded"}:
+        if code == "InsufficientInstanceCapacity":
+            raise NoCapacity(message) from e
+        if code in {"SpotMaxPriceTooLow", "MaxSpotInstanceCountExceeded"}:
             raise UserError(f"{code}: {message}\nTry another instance type, or on-demand.") from e
         if code == "UnauthorizedOperation" or "iam:PassRole" in message:
             raise UserError(

@@ -22,6 +22,7 @@ from .aws import UserError, get_identity, make_session, owner_from_identity, val
 from .config import load_network, load_recipe_config, recipe_param
 from .connect import connect
 from .instances import (
+    NoCapacity,
     build_run_instances_request,
     find_job_instances,
     get_job_instance,
@@ -30,7 +31,7 @@ from .instances import (
     run_instance,
     wait_until_ready,
 )
-from .pricing import LaunchOption, build_options, offered_zones, safe_on_demand_prices, spot_prices
+from .pricing import LaunchOption, build_options, offered_zones, safe_on_demand_prices, spot_prices, zone_order
 from .recipe import Recipe, list_recipes, load_recipe
 from .userdata import DEFAULT_MULTIPLEXER, MULTIPLEXERS, TERMINATE_GRACE_MINUTES, render_user_data
 
@@ -92,7 +93,8 @@ def _first_line(script: str) -> str:
     return lines[0] + (" ..." if len(lines) > 1 else "")
 
 
-def _choose_instance(args, ec2, session, recipe: Recipe, network) -> LaunchOption:
+def _choose_instance(args, ec2, session, recipe: Recipe, network) -> tuple[LaunchOption, list]:
+    """The instance type, pricing and zone, plus the zones to fall back on if that zone has no capacity."""
     pricing_flag = {True: "--spot", False: "--on-demand"}.get(args.spot, "--spot or --on-demand")
     spot = ui.resolve_choice("Pricing", args.spot, PRICING_CHOICES, flag=pricing_flag)
 
@@ -118,10 +120,28 @@ def _choose_instance(args, ec2, session, recipe: Recipe, network) -> LaunchOptio
 
     if args.type:
         ui.note("Instance type", _option_label(options[0]), "--type")
-        return options[0]
-    choices = [(_option_label(o), o) for o in options]  # cheapest first
-    return ui.resolve_choice(
-        "Instance type", None, choices, flag="--type", default=options[0], default_reason="cheapest"
+        option = options[0]
+    else:
+        choices = [(_option_label(o), o) for o in options]  # cheapest first
+        option = ui.resolve_choice(
+            "Instance type", None, choices, flag="--type", default=options[0], default_reason="cheapest"
+        )
+    return option, zone_order(option, zones_by_type[option.instance_type], spot_by_type_zone)
+
+
+def launch_in_zones(ec2, option: LaunchOption, zones: list, request_for: Callable[[str], dict]) -> str:
+    """Launch in the first of `zones` ((zone, price) pairs) that has capacity for the instance type."""
+    for i, (zone, _) in enumerate(zones):
+        try:
+            with ui.status(f"Launching in {zone}..."):
+                return run_instance(ec2, request_for(zone))
+        except NoCapacity:
+            retry = f" Trying {zones[i + 1][0]} ({_price(zones[i + 1][1])})." if i + 1 < len(zones) else ""
+            ui.info(f"  No {option.instance_type} capacity in {zone} right now.{retry}")
+    what = f"{'spot ' if option.spot else ''}{option.instance_type}"
+    raise UserError(
+        f"No {what} capacity in any of this account's zones ({', '.join(z for z, _ in zones)}) right now. "
+        "Try another instance type" + (", or on-demand." if option.spot else ", or later.")
     )
 
 
@@ -231,7 +251,7 @@ def cmd_launch(args, command: str = "", command_source: str = "") -> int:
         default_reason=f"saved in {recipe_param(recipe.name)}",
     )
 
-    option = _choose_instance(args, ec2, session, recipe, network)
+    option, zones = _choose_instance(args, ec2, session, recipe, network)
 
     def hours(h: float) -> str:
         cost = f", at most about ${option.price * h:.2f} at this price" if option.price is not None else ""
@@ -287,19 +307,22 @@ def cmd_launch(args, command: str = "", command_source: str = "") -> int:
         terminate_when_done=args.terminate_when_done,
         multiplexer=multiplexer,
     )
-    request = build_run_instances_request(
-        ami_id=latest_ubuntu_ami(ssm, recipe.arch),
-        instance_type=option.instance_type,
-        subnet_id=network.subnets[option.availability_zone],
-        security_group_id=network.security_group_id,
-        instance_profile=instance_profile,
-        user_data=user_data,
-        spot=option.spot,
-        tags=make_tags(recipe.name, owner, project, multiplexer),
-        root_volume_gb=recipe.root_volume_gb,
-    )
-    with ui.status("Launching..."):
-        instance_id = run_instance(ec2, request)
+    ami_id = latest_ubuntu_ami(ssm, recipe.arch)
+
+    def request_for(zone: str) -> dict:
+        return build_run_instances_request(
+            ami_id=ami_id,
+            instance_type=option.instance_type,
+            subnet_id=network.subnets[zone],
+            security_group_id=network.security_group_id,
+            instance_profile=instance_profile,
+            user_data=user_data,
+            spot=option.spot,
+            tags=make_tags(recipe.name, owner, project, multiplexer),
+            root_volume_gb=recipe.root_volume_gb,
+        )
+
+    instance_id = launch_in_zones(ec2, option, zones, request_for)
     ui.info(f"[green]Launched {instance_id}.[/green]")
     connect_rerun = ui.base_rerun("connect", args.aws_profile, args.region).add(instance_id)
     if args.no_connect:

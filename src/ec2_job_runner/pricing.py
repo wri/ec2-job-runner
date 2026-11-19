@@ -120,6 +120,21 @@ def build_options(
     return sorted(options, key=lambda o: (o.price is None, o.price or 0, o.instance_type))
 
 
+def zone_order(option: LaunchOption, zones: list[str], spot_by_type_zone: dict[tuple[str, str], float]) -> list:
+    """The zones to try for the chosen option if a launch fails for lack of capacity: its own zone first, then the
+    rest (for spot, cheapest first; zones without a spot price last). Returns (zone, price) pairs."""
+
+    def price(zone):
+        if option.spot:
+            return spot_by_type_zone.get((option.instance_type, zone))
+        return option.price
+
+    others = sorted(
+        (z for z in zones if z != option.availability_zone), key=lambda z: (price(z) is None, price(z) or 0, z)
+    )
+    return [(z, price(z)) for z in [option.availability_zone, *others]]
+
+
 def safe_on_demand_prices(session, instance_types: list[str], region: str) -> tuple[dict[str, float], str | None]:
     """Like on_demand_prices, but returns a warning instead of failing (e.g. no pricing:GetProducts access)."""
     try:
