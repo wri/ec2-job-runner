@@ -47,7 +47,7 @@ def test_no_command_means_interactive():
 
 
 def test_terminate_when_done():
-    assert "shutdown -h +2" in render_job_script(terminate_when_done=True)
+    assert "shutdown -h --no-wall +2" in render_job_script(terminate_when_done=True)
     assert "shutdown" not in render_job_script(terminate_when_done=False)
     assert "@@" not in render_job_script(terminate_when_done=True)
 

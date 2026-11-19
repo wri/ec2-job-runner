@@ -51,8 +51,9 @@ fi
 exec bash -l
 """
 
-_ON_FINISH_TERMINATE = r"""  echo "This instance will terminate in @@GRACE@@ minutes. To keep it: sudo shutdown -c"
-  sudo shutdown -h +@@GRACE@@ "ec2-job-runner: job finished"
+# --no-wall: systemd's broadcast messages write straight to the terminal, bypassing tmux, which garbles the screen.
+_ON_FINISH_TERMINATE = r"""  sudo shutdown -h --no-wall +@@GRACE@@ >/dev/null 2>&1
+  echo "This instance will terminate at $(date -u -d '+@@GRACE@@ min' '+%H:%M UTC'). To keep it: sudo shutdown -c"
 """
 
 # Runs as root at first boot.
