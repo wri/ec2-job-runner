@@ -187,8 +187,8 @@ def cmd_launch(args, command: str = "", command_source: str = "") -> int:
     ssm = session.client("ssm")
 
     with ui.status("Checking your AWS session..."):
-        identity = get_identity(session)
-    ui.heading(f"Launching {recipe.name} in account {identity.account} ({session.region_name})")
+        identity = get_identity(session, with_account_name=True)
+    ui.heading(f"Launching {recipe.name} in account {identity.account_label}, {session.region_name}")
     ui.note("Recipe", f"{recipe.name}: {recipe.description}")
 
     sso_owner = owner_from_identity(identity)
@@ -207,7 +207,7 @@ def cmd_launch(args, command: str = "", command_source: str = "") -> int:
     recorded_profile = account_config.instance_profile if account_config else None
     if not args.instance_profile and not recorded_profile:
         raise UserError(
-            f"No instance profile is set up for {recipe.name} in this account. "
+            f"No instance profile is set up for {recipe.name} in account {identity.account_label}. "
             f"An admin needs to run: ec2-job setup {recipe.name} (or pass --instance-profile)."
         )
     instance_profile = ui.resolve_text(
@@ -375,8 +375,8 @@ def cmd_setup(args) -> int:
     recipe = resolve_recipe(args)
     session = make_args_session(args)
     with ui.status("Checking your AWS session..."):
-        identity = get_identity(session)
-    ui.heading(f"Setting up account {identity.account} ({session.region_name}) for the {recipe.name} recipe")
+        identity = get_identity(session, with_account_name=True)
+    ui.heading(f"Setting up account {identity.account_label}, {session.region_name}, for the {recipe.name} recipe")
     ui.note("Signed in as", identity.arn)
     owner = owner_from_identity(identity) or "unknown"
     tags = [{"Key": "wri:owner", "Value": owner}, {"Key": "wri:project", "Value": "ec2-job-runner"}]

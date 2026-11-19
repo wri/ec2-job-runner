@@ -247,3 +247,8 @@ def test_command_to_script():
 def test_aws_profile_before_or_after_subcommand():
     assert build_parser().parse_args(["--aws-profile", "land", "list"]).aws_profile == "land"
     assert build_parser().parse_args(["list", "--aws-profile", "land"]).aws_profile == "land"
+
+
+def test_account_label():
+    assert Identity("111111111111", SSO_ARN).account_label == "111111111111"
+    assert Identity("111111111111", SSO_ARN, "land-research").account_label == "land-research (111111111111)"

@@ -6,6 +6,7 @@ import re
 from dataclasses import dataclass
 
 import boto3
+from botocore.exceptions import BotoCoreError, ClientError
 
 DEFAULT_REGION = "us-east-1"
 EMAIL_RE = re.compile(r"^[^@\s/]+@[^@\s/]+\.[^@\s/]+$")
@@ -23,6 +24,12 @@ def make_session(aws_profile: str | None, region: str | None) -> boto3.Session:
 class Identity:
     account: str
     arn: str
+    account_name: str | None = None
+
+    @property
+    def account_label(self) -> str:
+        """`name (number)`, or just the number if the name isn't known."""
+        return f"{self.account_name} ({self.account})" if self.account_name else self.account
 
     @property
     def session_name(self) -> str | None:
@@ -32,9 +39,18 @@ class Identity:
         return self.arn.rsplit("/", 1)[-1]
 
 
-def get_identity(session: boto3.Session) -> Identity:
+def get_identity(session: boto3.Session, with_account_name: bool = False) -> Identity:
     response = session.client("sts").get_caller_identity()
-    return Identity(account=response["Account"], arn=response["Arn"])
+    name = account_name(session) if with_account_name else None
+    return Identity(account=response["Account"], arn=response["Arn"], account_name=name)
+
+
+def account_name(session: boto3.Session) -> str | None:
+    """The account's name, best effort. account:GetAccountInformation is allowed by PowerUserAccess."""
+    try:
+        return session.client("account").get_account_information().get("AccountName")
+    except (ClientError, BotoCoreError):
+        return None
 
 
 def owner_from_identity(identity: Identity) -> str | None:
