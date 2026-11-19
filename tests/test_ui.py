@@ -2,7 +2,7 @@ import pytest
 
 from ec2_job_runner import ui
 from ec2_job_runner.aws import UserError, validate_owner
-from ec2_job_runner.cli import launch_rerun, parse_args, setup_rerun
+from ec2_job_runner.cli import launch_rerun, parse_args, resolve_aws_profile, resolve_recipe, setup_rerun
 
 CHOICES = [("Spot", True), ("On-demand", False)]
 
@@ -104,3 +104,46 @@ def test_setup_rerun():
     args = parse_args(["setup", "hello-world", "--region", "us-west-2"])
     rerun = setup_rerun(args, network_flags=["--vpc-id", "vpc-123"], instance_profile="MyProfile")
     assert rerun.text() == "ec2-job --region us-west-2 setup hello-world --vpc-id vpc-123 --instance-profile MyProfile"
+
+
+def _no_listing():
+    raise AssertionError("profiles shouldn't be listed")
+
+
+def test_aws_profile_flag_wins_and_goes_in_rerun():
+    assert resolve_aws_profile("land", {"AWS_PROFILE": "other"}, _no_listing) == ("land", "land")
+
+
+def test_aws_profile_from_env_is_noted_but_left_out_of_rerun(capsys):
+    assert resolve_aws_profile(None, {"AWS_PROFILE": "land"}, _no_listing) == (None, None)
+    assert "land" in capsys.readouterr().out
+
+
+def test_aws_profile_default_or_env_keys_need_no_prompt():
+    assert resolve_aws_profile(None, {}, lambda: ["default", "land"]) == (None, None)
+    assert resolve_aws_profile(None, {"AWS_ACCESS_KEY_ID": "x"}, _no_listing) == (None, None)
+
+
+def test_aws_profile_only_profile_is_used_and_goes_in_rerun():
+    assert resolve_aws_profile(None, {}, lambda: ["land"]) == ("land", "land")
+
+
+def test_aws_profile_without_default_or_terminal_names_the_flag():
+    with pytest.raises(UserError, match="--aws-profile"):
+        resolve_aws_profile(None, {}, lambda: ["land", "land-admin"])
+    with pytest.raises(UserError, match="aws configure sso"):
+        resolve_aws_profile(None, {}, lambda: [])
+
+
+def test_setup_recipe_is_optional_and_picked(monkeypatch):
+    import ec2_job_runner.cli as cli
+
+    args = parse_args(["setup"])
+    assert args.recipe is None
+    monkeypatch.setattr(cli, "list_recipes", lambda: ["hello-world"])
+    assert resolve_recipe(args).name == "hello-world"
+    assert args.recipe == "hello-world"
+    monkeypatch.setattr(cli, "list_recipes", lambda: ["carbon-budget", "hello-world"])
+    monkeypatch.setattr(cli, "load_recipe", lambda name: type("R", (), {"description": "", "name": name})())
+    with pytest.raises(UserError, match="RECIPE"):
+        resolve_recipe(parse_args(["setup"]))

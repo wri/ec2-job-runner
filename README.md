@@ -56,6 +56,9 @@ or the only option and prints which flag would change it. Otherwise it asks, lis
 instance type, that's the cheapest). `--yes` takes every default and skips the confirmation. It stops with an error
 for choices that have no default, such as spot or on-demand.
 
+The AWS profile follows the same rule: `--aws-profile`, else the `AWS_PROFILE` environment variable, else your
+`default` profile, else it asks which of your profiles to use.
+
 Before launching, it prints the same command with your choices as flags, so you can rerun it without prompts:
 
 ```
@@ -70,6 +73,8 @@ Instances are tagged `wri:owner` (your SSO email), `wri:project` (the recipe's, 
 ```
 ec2-job --aws-profile <admin-profile> setup hello-world
 ```
+
+Leave out the recipe to pick one from a list.
 
 1. **Network**, shared by all recipes: creates a small VPC with CloudFormation (stack `ec2-job-runner-network`:
    public subnets in each zone, an S3 gateway endpoint, and a security group with no inbound rules), or uses public

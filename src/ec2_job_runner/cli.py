@@ -7,10 +7,13 @@ setup end by printing the same command with every choice as a flag, so it can be
 from __future__ import annotations
 
 import argparse
+import os
 import shlex
 import sys
+from collections.abc import Callable, Mapping
 
-from botocore.exceptions import ClientError, NoCredentialsError, TokenRetrievalError
+import boto3
+from botocore.exceptions import ClientError, NoCredentialsError, ProfileNotFound, TokenRetrievalError
 from rich.markup import escape
 from rich.table import Table
 
@@ -126,6 +129,44 @@ def launch_rerun(args, *, spot: bool, instance_type: str, owner: str | None, com
     return rerun
 
 
+def resolve_aws_profile(
+    given: str | None, environ: Mapping[str, str], list_profiles: Callable[[], list[str]]
+) -> tuple[str | None, str | None]:
+    """Which AWS CLI profile to use: --aws-profile, else AWS_PROFILE, else the default profile (or credentials in
+    the environment), else ask. Returns (profile, value for the rerun command); the rerun value is set only when
+    the profile came from a flag or a prompt, so a rerun works in a new terminal."""
+    if given:
+        return given, given
+    if environ.get("AWS_PROFILE"):
+        ui.note("AWS profile", environ["AWS_PROFILE"], "AWS_PROFILE; change with --aws-profile")
+        return None, None
+    if environ.get("AWS_ACCESS_KEY_ID"):
+        return None, None
+    available = list_profiles()
+    if "default" in available:
+        return None, None
+    if not available:
+        raise UserError("No AWS CLI profiles found. Set one up with: aws configure sso")
+    profile = ui.resolve_choice("AWS profile", None, [(p, p) for p in sorted(available)], flag="--aws-profile")
+    return profile, profile
+
+
+def make_args_session(args) -> boto3.Session:
+    """The AWS session for a command, resolving the profile first. Stores a chosen profile in args.aws_profile so
+    rerun commands and `aws ssm start-session` use it too."""
+    profile, args.aws_profile = resolve_aws_profile(
+        args.aws_profile, os.environ, lambda: boto3.Session().available_profiles
+    )
+    return make_session(profile, args.region)
+
+
+def resolve_recipe(args) -> Recipe:
+    """The RECIPE argument, else the only recipe, else ask. Stores the choice in args.recipe for the rerun."""
+    choices = [(f"{name}: {load_recipe(name).description}", name) for name in list_recipes()]
+    args.recipe = ui.resolve_choice("Recipe", args.recipe, choices, flag="the RECIPE argument")
+    return load_recipe(args.recipe)
+
+
 # --- Commands --------------------------------------------------------------------------------------------------
 
 
@@ -141,7 +182,7 @@ def cmd_recipes(args) -> int:
 
 def cmd_launch(args, command: str = "", command_source: str = "") -> int:
     recipe = load_recipe(args.recipe)
-    session = make_session(args.aws_profile, args.region)
+    session = make_args_session(args)
     ec2 = session.client("ec2")
     ssm = session.client("ssm")
 
@@ -280,14 +321,14 @@ def _pick_instance(args, ec2, owner: str | None):
 
 
 def cmd_connect(args) -> int:
-    session = make_session(args.aws_profile, args.region)
+    session = make_args_session(args)
     ec2 = session.client("ec2")
     instance = _pick_instance(args, ec2, owner_from_identity(get_identity(session)))
     return connect(instance.instance_id, session.region_name, args.aws_profile, args.region)
 
 
 def cmd_list(args) -> int:
-    session = make_session(args.aws_profile, args.region)
+    session = make_args_session(args)
     owner = None if args.all else owner_from_identity(get_identity(session))
     instances = find_job_instances(session.client("ec2"), owner)
     if not instances:
@@ -312,7 +353,7 @@ def cmd_list(args) -> int:
 
 
 def cmd_terminate(args) -> int:
-    session = make_session(args.aws_profile, args.region)
+    session = make_args_session(args)
     ec2 = session.client("ec2")
     instance = _pick_instance(args, ec2, owner_from_identity(get_identity(session)))
     ui.note("Owner", instance.owner)
@@ -331,8 +372,8 @@ def setup_rerun(args, *, network_flags: list[str], instance_profile: str) -> ui.
 def cmd_setup(args) -> int:
     from . import setup
 
-    recipe = load_recipe(args.recipe)
-    session = make_session(args.aws_profile, args.region)
+    recipe = resolve_recipe(args)
+    session = make_args_session(args)
     with ui.status("Checking your AWS session..."):
         identity = get_identity(session)
     ui.heading(f"Setting up account {identity.account} ({session.region_name}) for the {recipe.name} recipe")
@@ -430,7 +471,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_recipes)
 
     p = sub.add_parser("setup", parents=[aws_options], help="set up an account for a recipe (admins)")
-    p.add_argument("recipe", metavar="RECIPE", help="recipe to set up")
+    p.add_argument("recipe", nargs="?", metavar="RECIPE", help="recipe to set up (default: pick from a list)")
     p.add_argument(
         "--instance-profile",
         help="existing instance profile to use (default: the one recorded last time, else pick from a list)",
@@ -470,6 +511,8 @@ def main(argv: list[str] | None = None) -> int:
         return args.func(args)
     except UserError as e:
         ui.err_console.print(f"[red]Error:[/red] {escape(str(e))}")
+    except ProfileNotFound as e:
+        print(f"Error: {e}. List your profiles with: aws configure list-profiles", file=sys.stderr)
     except (NoCredentialsError, TokenRetrievalError) as e:
         login = f"aws sso login --profile {args.aws_profile}" if args.aws_profile else "aws sso login"
         print(f"Error: {e}\nSign in first: {login}", file=sys.stderr)
