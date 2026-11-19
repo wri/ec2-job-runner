@@ -5,7 +5,8 @@ Launch an EC2 instance, connect to it, and run long jobs on it, from Windows, WS
 - **People sign in with AWS SSO.** No IAM users or access keys.
 - **Instances get their permissions from an instance profile** (for example, S3 access to the buckets a job needs).
 - **Connect in the same terminal** through Session Manager. No VPN, SSH keys, PuTTY or open ports.
-- **Jobs run in tmux**, so they keep going if your connection drops. Reconnect with `ec2-job connect`.
+- **Jobs run in screen** (or tmux, or in the background: `--multiplexer tmux|none`), so they keep going if your
+  connection drops. Reconnect with `ec2-job connect`.
 - **Instances clean up after themselves**: a maximum runtime, and optionally terminate when the job finishes.
 - **Pick spot or on-demand and an instance type** from a list with live prices.
 
@@ -30,25 +31,25 @@ Status: early development. See [PLAN.md](PLAN.md).
 ec2-job --aws-profile <profile> run hello-world --spot --terminate-when-done
 ```
 
-This launches a `t3.micro`, connects you to its tmux session and prints the instance's AWS identity (its instance
+This launches a `t3.micro`, connects you to its screen session and prints the instance's AWS identity (its instance
 profile's role, not you), then terminates the instance two minutes later. Add `--env S3_TEST_BUCKET=<bucket>` to
 also check the role can list a bucket.
-Detach with `Ctrl-b d`; the job keeps running.
+Detach with `Ctrl-a d`; the job keeps running.
 
 ## Commands
 
 | Command | What it does |
 |---|---|
 | `ec2-job launch RECIPE` | Launch an instance (asks spot or on-demand and the instance type, with prices) and connect |
-| `ec2-job run RECIPE [-- COMMAND]` | Same, and run a command in tmux (default: the recipe's command) |
-| `ec2-job connect [INSTANCE]` | Connect to an instance's tmux session |
+| `ec2-job run RECIPE [-- COMMAND]` | Same, and run a command (default: the recipe's command) |
+| `ec2-job connect [INSTANCE]` | Connect to an instance's job (its screen or tmux session, or a shell) |
 | `ec2-job list [--all]` | List your running instances |
 | `ec2-job terminate [INSTANCE]` | Terminate an instance |
 | `ec2-job recipes` | List the built-in recipes |
 | `ec2-job setup RECIPE` | Set up an account for a recipe (admins) |
 
 Useful options for `launch` and `run`: `--spot` / `--on-demand`, `--type`, `--max-hours`, `--terminate-when-done`,
-`--env KEY=VALUE`, `--owner`, `--project`, `--no-connect`, `--yes`. Run `ec2-job <command> --help` for all of them.
+`--env KEY=VALUE`, `--multiplexer`, `--owner`, `--project`, `--no-connect`, `--yes`. Run `ec2-job <command> --help` for all of them.
 
 ### Options, defaults and prompts
 

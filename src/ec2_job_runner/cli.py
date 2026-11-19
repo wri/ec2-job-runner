@@ -32,7 +32,7 @@ from .instances import (
 )
 from .pricing import LaunchOption, build_options, offered_zones, safe_on_demand_prices, spot_prices
 from .recipe import Recipe, list_recipes, load_recipe
-from .userdata import TERMINATE_GRACE_MINUTES, render_user_data
+from .userdata import DEFAULT_MULTIPLEXER, MULTIPLEXERS, TERMINATE_GRACE_MINUTES, render_user_data
 
 PRICING_CHOICES = [
     ("Spot (cheaper; AWS can reclaim it, losing local data)", True),
@@ -123,6 +123,7 @@ def launch_rerun(args, *, spot: bool, instance_type: str, owner: str | None, com
     rerun.flag("--owner", owner).flag("--project", args.project).flag("--instance-profile", args.instance_profile)
     for pair in args.env:
         rerun.flag("--env", pair)
+    rerun.flag("--multiplexer", args.multiplexer)
     rerun.flag("--terminate-when-done", args.terminate_when_done).flag("--no-connect", args.no_connect)
     if command_words:
         rerun.add("--", *command_words)
@@ -241,12 +242,19 @@ def cmd_launch(args, command: str = "", command_source: str = "") -> int:
                 else "keep the instance running"
             ),
         )
+    multiplexer = ui.resolve_value(
+        "Run the job in",
+        args.multiplexer,
+        DEFAULT_MULTIPLEXER,
+        flag="--multiplexer",
+        fmt=lambda m: "the background (no screen or tmux)" if m == "none" else m,
+    )
     ui.resolve_value(
         "After launch",
         True if args.no_connect else None,
         False,
         flag="--no-connect",
-        fmt=lambda n: "don't connect" if n else "connect to the tmux session",
+        fmt=lambda n: "don't connect" if n else "connect",
     )
 
     launch_rerun(
@@ -267,6 +275,7 @@ def cmd_launch(args, command: str = "", command_source: str = "") -> int:
         env=env,
         max_hours=max_hours,
         terminate_when_done=args.terminate_when_done,
+        multiplexer=multiplexer,
     )
     request = build_run_instances_request(
         ami_id=latest_ubuntu_ami(ssm, recipe.arch),
@@ -276,7 +285,7 @@ def cmd_launch(args, command: str = "", command_source: str = "") -> int:
         instance_profile=instance_profile,
         user_data=user_data,
         spot=option.spot,
-        tags=make_tags(recipe.name, owner, project),
+        tags=make_tags(recipe.name, owner, project, multiplexer),
         root_volume_gb=recipe.root_volume_gb,
     )
     with ui.status("Launching..."):
@@ -287,7 +296,7 @@ def cmd_launch(args, command: str = "", command_source: str = "") -> int:
         connect_rerun.show("Connect with")
         return 0
     wait_until_ready(session, instance_id)
-    return connect(instance_id, session.region_name, args.aws_profile, args.region)
+    return connect(instance_id, session.region_name, args.aws_profile, multiplexer, args.region)
 
 
 def cmd_run(args) -> int:
@@ -324,7 +333,7 @@ def cmd_connect(args) -> int:
     session = make_args_session(args)
     ec2 = session.client("ec2")
     instance = _pick_instance(args, ec2, owner_from_identity(get_identity(session)))
-    return connect(instance.instance_id, session.region_name, args.aws_profile, args.region)
+    return connect(instance.instance_id, session.region_name, args.aws_profile, instance.multiplexer, args.region)
 
 
 def cmd_list(args) -> int:
@@ -466,6 +475,12 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument(
             "--terminate-when-done", action="store_true", help="terminate the instance when the command finishes"
         )
+        p.add_argument(
+            "--multiplexer",
+            choices=MULTIPLEXERS,
+            help=f"keep the job's terminal alive while you're disconnected with screen or tmux, or run the job in "
+            f"the background with none (default: {DEFAULT_MULTIPLEXER})",
+        )
         p.add_argument("--no-connect", action="store_true", help="don't connect after launching")
         p.add_argument(
             "-y", "--yes", action="store_true", help="don't ask: take defaults (cheapest type) and skip confirmation"
@@ -479,14 +494,14 @@ def build_parser() -> argparse.ArgumentParser:
         "run",
         parents=[aws_options],
         usage="ec2-job run RECIPE [options] [-- COMMAND...]",
-        help="launch an instance and run a command in tmux",
-        description="Launch an instance and run a command in tmux. Everything after -- is the command "
+        help="launch an instance and run a command",
+        description="Launch an instance and run a command. Everything after -- is the command "
         "(default: the recipe's command). Example: ec2-job run hello-world --terminate-when-done -- echo hi",
     )
     launch_options(p)
     p.set_defaults(func=cmd_run)
 
-    p = sub.add_parser("connect", parents=[aws_options], help="connect to an instance's tmux session")
+    p = sub.add_parser("connect", parents=[aws_options], help="connect to an instance's job")
     p.add_argument(
         "instance_id", nargs="?", metavar="INSTANCE_ID", help="instance ID (default: your only instance, or pick one)"
     )

@@ -3,10 +3,10 @@
 What it does, in order:
 1. Starts a systemd timer that powers the instance off after the maximum runtime. Instances are launched with
    shutdown behaviour "terminate", so powering off terminates them.
-2. Writes the job files for the `ubuntu` user and starts the job's tmux session straight away, so someone who
-   connects early sees setup progress instead of an empty shell.
+2. Writes the job files for the `ubuntu` user and starts the job straight away, in a screen or tmux session (or
+   in the background with --multiplexer none), so someone who connects early sees setup progress.
 3. Runs the shared setup (AWS CLI) and then the recipe's setup script, and marks setup as ready or failed.
-   The tmux session waits for that marker, then runs the job command (if any) and leaves a shell open.
+   The job waits for that marker, then runs the job command (if any) and, in screen or tmux, leaves a shell open.
 
 Everything user-supplied (commands, environment values, setup scripts) is base64-encoded into the script,
 so it never needs shell quoting.
@@ -19,7 +19,10 @@ import re
 import shlex
 
 UBUNTU_AMI_PARAM = "/aws/service/canonical/ubuntu/server/24.04/stable/current/{arch}/hvm/ebs-gp3/ami-id"
-TMUX_SESSION = "job"
+SESSION_NAME = "job"  # the screen or tmux session
+# Keeps the job's terminal alive while nobody is connected. "none" runs the job in the background instead.
+MULTIPLEXERS = ("screen", "tmux", "none")
+DEFAULT_MULTIPLEXER = "screen"
 STATE_DIR = "/var/lib/ec2-job-runner"
 SETUP_LOG = "/var/log/ec2-job-runner.log"
 JOB_LOG = "/home/ubuntu/ec2-job.log"
@@ -27,7 +30,8 @@ TERMINATE_GRACE_MINUTES = 2
 
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
-# Runs as `ubuntu` inside the tmux session.
+# Runs as `ubuntu`, in the screen or tmux session, or as a systemd service with its output going to the job log
+# (--multiplexer none). It only opens a shell at the end when it has a terminal.
 _JOB_SCRIPT = r"""#!/bin/bash
 STATE=@@STATE_DIR@@
 echo "ec2-job-runner: waiting for instance setup to finish (log: @@SETUP_LOG@@)..."
@@ -35,26 +39,53 @@ until [ -f "$STATE/ready" ] || [ -f "$STATE/failed" ]; do sleep 5; done
 if [ -f "$STATE/failed" ]; then
   echo "Instance setup FAILED. Last lines of @@SETUP_LOG@@:"
   sudo tail -n 40 @@SETUP_LOG@@
-  exec bash -l
+  [ -t 0 ] && exec bash -l
+  exit 1
 fi
 [ -f "$HOME/ec2-job.env" ] && . "$HOME/ec2-job.env"
 echo "Setup finished."
 if [ -s "$HOME/ec2-job-command.sh" ]; then
   echo "Running job at $(date -u) (output also saved to @@JOB_LOG@@)"
   echo "----------------------------------------------------------------"
-  bash "$HOME/ec2-job-command.sh" 2>&1 | tee -a "@@JOB_LOG@@"
-  status=${PIPESTATUS[0]}
+  if [ -t 1 ]; then
+    bash "$HOME/ec2-job-command.sh" 2>&1 | tee -a "@@JOB_LOG@@"
+    status=${PIPESTATUS[0]}
+  else  # no terminal: this script's output already goes to the job log
+    bash "$HOME/ec2-job-command.sh" 2>&1
+    status=$?
+  fi
   echo "----------------------------------------------------------------"
   echo "Job finished at $(date -u) with exit code $status"
 @@ON_FINISH@@
 fi
-exec bash -l
+[ -t 0 ] && exec bash -l
+exit "${status:-0}"
 """
 
-# --no-wall: systemd's broadcast messages write straight to the terminal, bypassing tmux, which garbles the screen.
+# --no-wall: systemd's broadcast messages write straight to the terminal, bypassing screen or tmux, which garbles
+# the display.
 _ON_FINISH_TERMINATE = r"""  sudo shutdown -h --no-wall +@@GRACE@@ >/dev/null 2>&1
   echo "This instance will terminate at $(date -u -d '+@@GRACE@@ min' '+%H:%M UTC'). To keep it: sudo shutdown -c"
 """
+
+# How the user data starts the job for each multiplexer.
+_START_JOB = {
+    "screen": r"""command -v screen >/dev/null || apt-get install -y screen
+cat > /home/ubuntu/.screenrc <<'EOF'
+startup_message off
+defscrollback 10000
+# Send output to the terminal's own scrollback, so the mouse wheel and scrollbar work.
+termcapinfo xterm* ti@:te@
+EOF
+chown ubuntu:ubuntu /home/ubuntu/.screenrc
+sudo -u ubuntu -i screen -dmS @@SESSION@@ /home/ubuntu/ec2-job.sh""",
+    "tmux": r"""command -v tmux >/dev/null || apt-get install -y tmux
+sudo -u ubuntu -i tmux new-session -d -s @@SESSION@@ /home/ubuntu/ec2-job.sh""",
+    "none": r"""touch @@JOB_LOG@@
+chown ubuntu:ubuntu @@JOB_LOG@@
+systemd-run --unit=ec2-job --uid=ubuntu --working-directory=/home/ubuntu \
+  -p StandardOutput=append:@@JOB_LOG@@ -p StandardError=append:@@JOB_LOG@@ /bin/bash -l /home/ubuntu/ec2-job.sh""",
+}
 
 # Runs as root at first boot.
 _USER_DATA = r"""#!/bin/bash
@@ -76,9 +107,8 @@ chown ubuntu:ubuntu /home/ubuntu/ec2-job.sh /home/ubuntu/ec2-job-command.sh /hom
 chmod 700 /home/ubuntu/ec2-job.sh /home/ubuntu/ec2-job-command.sh
 chmod 600 /home/ubuntu/ec2-job.env
 
-# Start the tmux session now so connecting early shows progress.
-command -v tmux >/dev/null || apt-get install -y tmux
-sudo -u ubuntu -i tmux new-session -d -s @@TMUX_SESSION@@ /home/ubuntu/ec2-job.sh
+# Start the job now so connecting early shows setup progress.
+@@START_JOB@@
 
 # Recipe setup script.
 echo '@@RECIPE_SETUP_B64@@' | base64 -d > "$STATE/recipe-setup.sh"
@@ -134,6 +164,7 @@ def render_user_data(
     env: dict[str, str],
     max_hours: float,
     terminate_when_done: bool,
+    multiplexer: str = DEFAULT_MULTIPLEXER,
 ) -> str:
     if max_hours <= 0:
         raise ValueError("max_hours must be positive")
@@ -143,7 +174,9 @@ def render_user_data(
         .replace("@@SETUP_LOG@@", SETUP_LOG)
         .replace("@@STATE_DIR@@", STATE_DIR)
         .replace("@@MAX_SECONDS@@", str(int(max_hours * 3600)))
-        .replace("@@TMUX_SESSION@@", TMUX_SESSION)
+        .replace("@@START_JOB@@", _START_JOB[multiplexer])
+        .replace("@@SESSION@@", SESSION_NAME)
+        .replace("@@JOB_LOG@@", JOB_LOG)
         .replace("@@JOB_SCRIPT_B64@@", _b64(render_job_script(terminate_when_done)))
         .replace("@@COMMAND_B64@@", _b64(command_file))
         .replace("@@ENV_B64@@", _b64(render_env_file(env)))

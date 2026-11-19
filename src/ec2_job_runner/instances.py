@@ -7,15 +7,22 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from .aws import UserError
-from .userdata import UBUNTU_AMI_PARAM
+from .userdata import DEFAULT_MULTIPLEXER, UBUNTU_AMI_PARAM
 
 RECIPE_TAG = "ec2-job-runner:recipe"
 OWNER_TAG = "wri:owner"
 PROJECT_TAG = "wri:project"
+MULTIPLEXER_TAG = "ec2-job-runner:multiplexer"  # so `connect` knows how to attach
 ACTIVE_STATES = ["pending", "running", "stopping"]
 
 
-def make_tags(recipe_name: str, owner: str, project: str, now: datetime | None = None) -> list[dict]:
+def make_tags(
+    recipe_name: str,
+    owner: str,
+    project: str,
+    multiplexer: str = DEFAULT_MULTIPLEXER,
+    now: datetime | None = None,
+) -> list[dict]:
     now = now or datetime.now(UTC)
     user = owner.split("@", 1)[0]
     return [
@@ -23,6 +30,7 @@ def make_tags(recipe_name: str, owner: str, project: str, now: datetime | None =
         {"Key": OWNER_TAG, "Value": owner},
         {"Key": PROJECT_TAG, "Value": project},
         {"Key": RECIPE_TAG, "Value": recipe_name},
+        {"Key": MULTIPLEXER_TAG, "Value": multiplexer},
     ]
 
 
@@ -134,6 +142,7 @@ class JobInstance:
     spot: bool
     zone: str
     launch_time: datetime
+    multiplexer: str
 
     @property
     def uptime_hours(self) -> float:
@@ -153,6 +162,7 @@ def _from_description(instance: dict) -> JobInstance:
         spot=instance.get("InstanceLifecycle") == "spot",
         zone=instance["Placement"]["AvailabilityZone"],
         launch_time=instance["LaunchTime"],
+        multiplexer=tags.get(MULTIPLEXER_TAG, "tmux"),  # instances from before the tag used tmux
     )
 
 

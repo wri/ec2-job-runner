@@ -25,11 +25,20 @@ def _render(**overrides):
     return render_user_data(**kwargs)
 
 
-def test_max_runtime_timer_and_tmux():
+def test_max_runtime_timer_and_screen_by_default():
     user_data = _render()
     assert user_data.startswith("#!/bin/bash\n")
     assert "--on-active=5400s /bin/systemctl poweroff" in user_data
-    assert "tmux new-session -d -s job /home/ubuntu/ec2-job.sh" in user_data
+    assert "screen -dmS job /home/ubuntu/ec2-job.sh" in user_data
+    assert "tmux" not in user_data
+
+
+def test_tmux_and_none():
+    assert "tmux new-session -d -s job /home/ubuntu/ec2-job.sh" in _render(multiplexer="tmux")
+    none = _render(multiplexer="none")
+    assert "systemd-run --unit=ec2-job --uid=ubuntu" in none
+    assert "StandardOutput=append:/home/ubuntu/ec2-job.log" in none
+    assert "screen" not in none and "tmux" not in none
 
 
 def test_command_env_and_setup_are_base64_encoded():
@@ -53,7 +62,8 @@ def test_terminate_when_done():
 
 
 def test_no_placeholders_left():
-    assert "@@" not in _render()
+    for multiplexer in ("screen", "tmux", "none"):
+        assert "@@" not in _render(multiplexer=multiplexer)
 
 
 def test_rejects_bad_env_key():
@@ -68,7 +78,7 @@ def test_rejects_oversized_user_data():
 
 @pytest.mark.skipif(not shutil.which("bash"), reason="needs bash")
 def test_scripts_are_valid_bash(tmp_path):
-    user_data = _render(terminate_when_done=True)
+    user_data = _render(terminate_when_done=True) + _render(multiplexer="tmux") + _render(multiplexer="none")
     for i, script in enumerate([user_data, *_decoded_blobs(user_data)]):
         path = tmp_path / f"script{i}.sh"
         path.write_text(script)

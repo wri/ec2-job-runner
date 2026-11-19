@@ -1,7 +1,7 @@
-"""Connecting to an instance's tmux session through Session Manager.
+"""Connecting to an instance's job through Session Manager.
 
 Uses the AWS CLI (`aws ssm start-session`) and the Session Manager plugin, which work the same on Windows,
-WSL and macOS. All terminal handling (tmux) happens on the instance.
+WSL and macOS. All terminal handling (screen or tmux) happens on the instance.
 """
 
 from __future__ import annotations
@@ -11,16 +11,28 @@ import shutil
 import subprocess
 
 from .aws import UserError
-from .userdata import TMUX_SESSION
+from .userdata import JOB_LOG, SESSION_NAME
 
 PLUGIN_URL = (
     "https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html"
 )
 
+# What to run on the instance for each multiplexer: attach to the job's session, or start a new one if it has
+# ended. With "none", the job runs in the background, so just open a shell.
+REMOTE_COMMANDS = {
+    "screen": f"sudo -iu ubuntu screen -d -R -S {SESSION_NAME}",
+    "tmux": f"sudo -iu ubuntu tmux new-session -A -s {SESSION_NAME}",
+    "none": "sudo -iu ubuntu",
+}
 
-def build_start_session_command(instance_id: str, region: str, aws_profile: str | None) -> list[str]:
-    # Attach to the job's tmux session, or start a new one if it has ended.
-    remote = f"sudo -iu ubuntu tmux new-session -A -s {TMUX_SESSION}"
+HINTS = {
+    "screen": "[bold]Detach with Ctrl-a then d[/bold]; the job keeps running.",
+    "tmux": "[bold]Detach with Ctrl-b then d[/bold]; the job keeps running.",
+    "none": f"The job runs in the background; follow its output with [bold]tail -f {JOB_LOG}[/bold].",
+}
+
+
+def build_start_session_command(instance_id: str, region: str, aws_profile: str | None, multiplexer: str) -> list[str]:
     command = [
         "aws",
         "ssm",
@@ -30,7 +42,7 @@ def build_start_session_command(instance_id: str, region: str, aws_profile: str 
         "--document-name",
         "AWS-StartInteractiveCommand",
         "--parameters",
-        json.dumps({"command": [remote]}),
+        json.dumps({"command": [REMOTE_COMMANDS[multiplexer]]}),
         "--region",
         region,
     ]
@@ -46,12 +58,14 @@ def check_prerequisites() -> None:
         raise UserError(f"The Session Manager plugin isn't installed or isn't on your PATH. Install it: {PLUGIN_URL}")
 
 
-def connect(instance_id: str, region: str, aws_profile: str | None, region_flag: str | None = None) -> int:
-    """Open the tmux session. `region_flag` is the --region the user gave, for the reconnect hint."""
+def connect(
+    instance_id: str, region: str, aws_profile: str | None, multiplexer: str, region_flag: str | None = None
+) -> int:
+    """Connect to the job. `region_flag` is the --region the user gave, for the reconnect hint."""
     from . import ui
 
     check_prerequisites()
-    ui.info(f"\nConnecting to {instance_id}. [bold]Detach with Ctrl-b then d[/bold]; the job keeps running.\n")
-    result = subprocess.run(build_start_session_command(instance_id, region, aws_profile))
+    ui.info(f"\nConnecting to {instance_id}. {HINTS[multiplexer]}\n")
+    result = subprocess.run(build_start_session_command(instance_id, region, aws_profile, multiplexer))
     ui.base_rerun("connect", aws_profile, region_flag).add(instance_id).show("Reconnect with")
     return result.returncode

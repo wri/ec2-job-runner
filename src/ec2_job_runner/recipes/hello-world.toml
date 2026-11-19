@@ -1,6 +1,6 @@
 # Minimal example recipe. Copy this file to start a new one.
 #
-# Tests the whole flow (SSO, instance profile, Session Manager, tmux, tags, auto-terminate)
+# Tests the whole flow (SSO, instance profile, Session Manager, screen, tags, auto-terminate)
 # in a few minutes for about a cent.
 
 name = "hello-world"
@@ -17,7 +17,7 @@ arch = "amd64"
 small = ["t3.micro", "t3.small", "t3a.micro", "t3a.small"]
 
 [setup]
-# Extra setup run as root at first boot, after the shared setup (tmux, AWS CLI).
+# Extra setup run as root at first boot, after the shared setup (screen or tmux, AWS CLI).
 # Use `script` for an inline script or `script_file` for a file next to this one.
 script = ""
 

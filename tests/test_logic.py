@@ -41,13 +41,16 @@ def test_validate_owner():
 def test_tags():
     tags = {
         t["Key"]: t["Value"]
-        for t in make_tags("hello-world", "jane.doe@example.org", "proj", now=datetime(2026, 11, 18, 9, 5, tzinfo=UTC))
+        for t in make_tags(
+            "hello-world", "jane.doe@example.org", "proj", "screen", now=datetime(2026, 11, 18, 9, 5, tzinfo=UTC)
+        )
     }
     assert tags == {
         "Name": "hello-world-jane.doe-20261118-0905",
         "wri:owner": "jane.doe@example.org",
         "wri:project": "proj",
         "ec2-job-runner:recipe": "hello-world",
+        "ec2-job-runner:multiplexer": "screen",
     }
 
 
@@ -115,10 +118,12 @@ def test_run_instances_request_on_demand_with_root_volume():
 
 
 def test_start_session_command():
-    command = build_start_session_command("i-123", "us-east-1", "land")
+    command = build_start_session_command("i-123", "us-east-1", "land", "screen")
     assert command[:5] == ["aws", "ssm", "start-session", "--target", "i-123"]
-    assert '"sudo -iu ubuntu tmux new-session -A -s job"' in command[command.index("--parameters") + 1]
+    assert '"sudo -iu ubuntu screen -d -R -S job"' in command[command.index("--parameters") + 1]
     assert command[-2:] == ["--profile", "land"]
+    tmux = build_start_session_command("i-123", "us-east-1", None, "tmux")
+    assert '"sudo -iu ubuntu tmux new-session -A -s job"' in tmux[tmux.index("--parameters") + 1]
 
 
 # --- Pricing ---

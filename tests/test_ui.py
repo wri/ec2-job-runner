@@ -92,11 +92,13 @@ def test_launch_rerun_includes_choices_but_not_defaults_or_yes():
 
 
 def test_launch_rerun_keeps_overrides():
-    args = parse_args(["launch", "hello-world", "--max-hours", "2.0", "--project", "p", "--no-connect"])
+    args = parse_args(
+        ["launch", "hello-world", "--max-hours", "2.0", "--project", "p", "--multiplexer", "none", "--no-connect"]
+    )
     rerun = launch_rerun(args, spot=False, instance_type="t3.small", owner="a@wri.org", command_words=[])
     assert rerun.text() == (
         "ec2-job launch hello-world --on-demand --type t3.small --max-hours 2 --owner a@wri.org --project p "
-        "--no-connect"
+        "--multiplexer none --no-connect"
     )
 
 
