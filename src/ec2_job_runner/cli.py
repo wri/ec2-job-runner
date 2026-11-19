@@ -410,8 +410,9 @@ def cmd_setup(args) -> int:
         tags,
         ignore_saved=args.reconfigure,
         account=identity.account_label,
+        permission_sets=args.permission_set,
     )
-    setup.setup_permission_sets(session, recipe.name, config, args.permission_set, account=identity.account_label)
+    setup.check_access(session.client("iam"), recipe.name, config.role_arn, config.permission_sets)
 
     network_flags: list[str] = []
     if configured:

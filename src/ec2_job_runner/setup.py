@@ -4,8 +4,9 @@
    existing VPC plus a security group with no inbound rules.
 2. Instance profile for this recipe: create a role with CloudFormation (stack ec2-job-runner-recipe-<recipe>), or
    choose an existing instance profile.
-3. Record both in SSM parameters, which users read.
-4. Print the iam:PassRole statement the users' permission set needs.
+3. The SSO permission sets users sign in with (to check later runs too).
+4. Record the network and the recipe's settings in SSM parameters, which users read.
+5. Check each permission set can launch the recipe, and print the iam:PassRole statement for any that can't.
 """
 
 from __future__ import annotations
@@ -454,8 +455,9 @@ def setup_recipe(
     tags: list[dict],
     ignore_saved: bool = False,
     account: str = "",
+    permission_sets: list[str] | None = None,
 ) -> RecipeAccountConfig:
-    ui.heading(f"Instance profile for {recipe_name}")
+    ui.heading(f"{recipe_name} settings")
     ssm = session.client("ssm")
     iam = session.client("iam")
     current = None if ignore_saved else load_recipe_config(ssm, recipe_name)
@@ -486,7 +488,7 @@ def setup_recipe(
         instance_profile=chosen["InstanceProfileName"],
         role_arn=role["Arn"],
         stack_name=stack_name,
-        permission_sets=current.permission_sets if current else [],
+        permission_sets=choose_permission_sets(iam, permission_sets or [], current.permission_sets if current else []),
     )
     save_recipe_config(ssm, recipe_name, config)
     saved(f"{recipe_name} settings", recipe_param(recipe_name), account, session.region_name)
@@ -547,51 +549,50 @@ def denied_actions(iam, principal_arn: str, role_arn: str) -> list[str]:
     return denied
 
 
-def setup_permission_sets(
-    session, recipe_name: str, config: RecipeAccountConfig, given: list[str], account: str = ""
-) -> None:
-    """Check the permission sets users sign in with, and save the list so later runs check them again."""
-    chosen = check_permission_sets(session.client("iam"), recipe_name, config.role_arn, given, config.permission_sets)
-    if chosen != config.permission_sets:
-        config.permission_sets = chosen
-        save_recipe_config(session.client("ssm"), recipe_name, config)
-        saved(f"{recipe_name} settings", recipe_param(recipe_name), account, session.region_name)
-
-
-def check_permission_sets(iam, recipe_name: str, role_arn: str, given: list[str], saved_sets: list[str]) -> list[str]:
-    """Ask which permission sets the recipe's users sign in with, check each can launch it, and say what to add
-    where it can't. Returns the permission sets checked."""
-    ui.heading("Users' permission sets")
+def choose_permission_sets(iam, given: list[str], saved_sets: list[str]) -> list[str]:
+    """Which SSO permission sets the recipe's users sign in with: --permission-set, else the saved ones, else ask
+    (from those assigned to this account)."""
     try:
         roles = sso_permission_set_roles(iam)
     except ClientError as e:
-        ui.warn(f"Couldn't list this account's permission sets ({e.response['Error']['Code']}), so not checking them.")
-        print_pass_role_statement(role_arn, recipe_name)
-        return saved_sets
+        ui.warn(f"Couldn't list this account's permission sets ({e.response['Error']['Code']}).")
+        return given or saved_sets
     unknown = [name for name in given if name not in roles]
     if unknown:
         raise UserError(f"Not assigned to this account: {', '.join(unknown)}. Permission sets here: {', '.join(roles)}")
-    chosen = ui.resolve_multi(
-        "Permission sets",
+    return ui.resolve_multi(
+        "Users' permission sets",
         given,
         list(roles),
         flag="--permission-set",
         default=[name for name in saved_sets if name in roles],
         default_reason="saved",
     )
-    if not chosen:
-        ui.info("  No permission sets chosen, so not checking any.")
-        print_pass_role_statement(role_arn, recipe_name)
-        return []
 
+
+def check_access(iam, recipe_name: str, role_arn: str, permission_sets: list[str]) -> None:
+    """Check each permission set can launch the recipe, and say what to add where it can't."""
+    ui.heading(f"Can users launch {recipe_name}?")
+    if not permission_sets:
+        ui.info("  No permission sets chosen, so not checking any (choose with --permission-set).")
+        print_pass_role_statement(role_arn, recipe_name)
+        return
+    try:
+        roles = sso_permission_set_roles(iam)
+    except ClientError as e:
+        ui.warn(f"Couldn't list this account's permission sets ({e.response['Error']['Code']}), so not checking them.")
+        print_pass_role_statement(role_arn, recipe_name, permission_sets)
+        return
     needs_pass_role = []
-    for name in chosen:
+    for name in permission_sets:
+        if name not in roles:
+            ui.warn(f"{name} is no longer assigned to this account; skipping it.")
+            continue
         with ui.status(f"Checking {name}..."):
             denied = denied_actions(iam, roles[name], role_arn)
         if not denied:
             ui.info(f"  [green]✓[/green] {name} can launch {recipe_name}.")
-            continue
-        if denied == ["iam:PassRole"]:
+        elif denied == ["iam:PassRole"]:
             ui.info(f"  [red]✗[/red] {name} can't pass the role to EC2 (iam:PassRole).")
             needs_pass_role.append(name)
         else:
@@ -602,7 +603,6 @@ def check_permission_sets(iam, recipe_name: str, role_arn: str, given: list[str]
             )
     if needs_pass_role:
         print_pass_role_statement(role_arn, recipe_name, needs_pass_role)
-    return chosen
 
 
 def print_pass_role_statement(role_arn: str, recipe_name: str, permission_sets: list[str] | None = None) -> None:
