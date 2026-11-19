@@ -9,6 +9,8 @@ from ec2_job_runner.instances import build_run_instances_request, make_tags
 from ec2_job_runner.pricing import build_options, parse_on_demand_price
 from ec2_job_runner.recipe import list_recipes, load_recipe
 from ec2_job_runner.setup import (
+    bucket_policy_statements,
+    check_role,
     instance_profile_template,
     network_from_stack_outputs,
     network_template,
@@ -68,6 +70,15 @@ def test_hello_world_recipe():
     assert recipe.default_max_hours == 1
     assert "t3.micro" in recipe.all_instance_types
     assert "aws sts get-caller-identity" in recipe.default_command
+
+
+def test_carbon_budget_recipe():
+    recipe = load_recipe("carbon-budget")
+    assert set(recipe.instance_types) == {"small", "full"}
+    assert all(t.split(".")[0].endswith("d") for t in recipe.all_instance_types)  # local disks
+    assert recipe.variables["CARBON_BUDGET_BRANCH"].default == "master"
+    assert "CARBON_BUDGET_BRANCH" in recipe.setup_script and "run-model" in recipe.setup_script
+    assert recipe.role_statements and not recipe.default_command
 
 
 def test_unknown_recipe():
@@ -276,6 +287,77 @@ def test_instance_profile_template():
     profile = template["Resources"]["InstanceProfile"]["Properties"]
     assert profile["InstanceProfileName"] == "ec2-job-runner-hello-world"
     assert profile["Roles"] == [{"Ref": "Role"}]
+
+
+def test_instance_profile_template_with_recipe_statements():
+    statements = load_recipe("carbon-budget").role_statements
+    role = instance_profile_template("carbon-budget", statements)["Resources"]["Role"]["Properties"]
+    assert role["Policies"] == [
+        {"PolicyName": "carbon-budget", "PolicyDocument": {"Version": "2012-10-17", "Statement": statements}}
+    ]
+
+
+def test_bucket_policy_statements_only_for_other_accounts_buckets():
+    role = "arn:aws:iam::1:role/ec2-job-runner/ec2-job-runner-x"
+    statements = [
+        {
+            "Sid": "List",
+            "Effect": "Allow",
+            "Action": ["s3:ListBucket"],
+            "Resource": ["arn:aws:s3:::a", "arn:aws:s3:::b"],
+        },
+        {"Effect": "Allow", "Action": "s3:GetObject", "Resource": "arn:aws:s3:::a/*"},
+        {"Effect": "Allow", "Action": "ec2:DescribeInstances", "Resource": "*"},
+    ]
+    assert bucket_policy_statements(role, statements, skip_buckets={"b"}) == {
+        "a": [
+            {
+                "Sid": "EC2JobRunnerList",
+                "Effect": "Allow",
+                "Principal": {"AWS": role},
+                "Action": ["s3:ListBucket"],
+                "Resource": "arn:aws:s3:::a",
+            },
+            {"Effect": "Allow", "Principal": {"AWS": role}, "Action": "s3:GetObject", "Resource": "arn:aws:s3:::a/*"},
+        ]
+    }
+
+
+class FakeRoleIam:
+    def __init__(self, denied: set[tuple[str, str]], ssm_core: bool = True):
+        self.denied, self.ssm_core = denied, ssm_core
+
+    def list_attached_role_policies(self, RoleName):
+        arn = "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore" if self.ssm_core else "arn:aws:iam::1:policy/x"
+        return {"AttachedPolicies": [{"PolicyArn": arn}]}
+
+    def simulate_principal_policy(self, PolicySourceArn, ActionNames, ResourceArns):
+        def decision(action, arn):
+            return "implicitDeny" if (action, arn) in self.denied else "allowed"
+
+        return {
+            "EvaluationResults": [
+                {
+                    "EvalActionName": a,
+                    "EvalResourceName": "*",
+                    "EvalDecision": "n/a",
+                    "ResourceSpecificResults": [
+                        {"EvalResourceName": r, "EvalResourceDecision": decision(a, r)} for r in ResourceArns
+                    ],
+                }
+                for a in ActionNames
+            ]
+        }
+
+
+def test_check_role_reports_missing_recipe_permissions():
+    role = {"RoleName": "r", "Arn": "arn:aws:iam::1:role/r"}
+    statements = [{"Effect": "Allow", "Action": ["s3:GetObject"], "Resource": ["arn:aws:s3:::a/*", "arn:aws:s3:::b/*"]}]
+    assert check_role(FakeRoleIam(set()), role, statements) == []
+    [warning] = check_role(FakeRoleIam({("s3:GetObject", "arn:aws:s3:::b/*")}), role, statements)
+    assert "s3:GetObject on arn:aws:s3:::b/*" in warning
+    [warning] = check_role(FakeRoleIam(set(), ssm_core=False), role, [])
+    assert "AmazonSSMManagedInstanceCore" in warning
 
 
 def test_pass_role_statement_covers_all_created_roles():

@@ -5,7 +5,8 @@ What it does, in order:
    shutdown behaviour "terminate", so powering off terminates them.
 2. Writes the job files for the `ubuntu` user and starts the job straight away, in a screen or tmux session (or
    in the background with --multiplexer none), so someone who connects early sees setup progress.
-3. Runs the shared setup (AWS CLI) and then the recipe's setup script, and marks setup as ready or failed.
+3. Runs the shared setup (AWS CLI) and then the recipe's setup script (with the job's environment variables), and
+   marks setup as ready or failed.
    The job waits for that marker, then runs the job command (if any) and, in screen or tmux, leaves a shell open.
 
 Everything user-supplied (commands, environment values, setup scripts) is base64-encoded into the script,
@@ -120,6 +121,8 @@ setup() {
     snap wait system seed.loaded
     snap install aws-cli --classic
   fi
+  # The recipe's setup script sees the job's environment (--env and the recipe's variables).
+  . /home/ubuntu/ec2-job.env
   bash -euxo pipefail "$STATE/recipe-setup.sh"
 }
 

@@ -75,6 +75,18 @@ def _parse_env(pairs: list[str]) -> dict[str, str]:
     return env
 
 
+def resolve_env(recipe: Recipe, pairs: list[str]) -> dict[str, str]:
+    """The job's environment: --env values, plus each of the recipe's variables (from --env, else its default, else
+    ask)."""
+    env = _parse_env(pairs)
+    for name, variable in recipe.variables.items():
+        env[name] = ui.resolve_text(variable.label, env.get(name), flag=f"--env {name}=...", default=variable.default)
+    extra = [name for name in env if name not in recipe.variables]
+    if extra:
+        ui.note("Environment", ", ".join(extra), "--env")
+    return env
+
+
 def _first_line(script: str) -> str:
     lines = script.strip().splitlines() or [""]
     return lines[0] + (" ..." if len(lines) > 1 else "")
@@ -226,9 +238,7 @@ def cmd_launch(args, command: str = "", command_source: str = "") -> int:
         return f"{h:g} hours{cost}"
 
     max_hours = ui.resolve_value("Max runtime", args.max_hours, recipe.default_max_hours, flag="--max-hours", fmt=hours)
-    env = _parse_env(args.env)
-    if env:
-        ui.note("Environment", ", ".join(env), "--env")
+    env = resolve_env(recipe, args.env)
     if command:
         ui.note("Command", _first_line(command), command_source)
         ui.resolve_value(
@@ -419,8 +429,10 @@ def cmd_setup(args) -> int:
         tags,
         ignore_saved=args.reconfigure,
         account=identity.account_label,
+        role_statements=recipe.role_statements,
     )
     checked = setup.check_access(session.client("iam"), recipe.name, config.role_arn, args.permission_set)
+    setup.print_bucket_policies(session, config.role_arn, recipe.role_statements)
 
     network_flags: list[str] = []
     if configured:

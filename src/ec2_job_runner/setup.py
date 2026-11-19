@@ -2,11 +2,12 @@
 
 1. Network (shared by all recipes): create a small dedicated VPC with CloudFormation, or use public subnets in an
    existing VPC plus a security group with no inbound rules.
-2. Instance profile for this recipe: create a role with CloudFormation (stack ec2-job-runner-recipe-<recipe>), or
-   choose an existing instance profile.
+2. Instance profile for this recipe: create a role with CloudFormation (stack ec2-job-runner-recipe-<recipe>), with
+   the recipe's [role] statements, or choose an existing instance profile.
 3. Record both in SSM parameters, which users read.
 4. Check the SSO permission sets you choose can launch the recipe, and print the iam:PassRole statement for any
    that can't.
+5. Print the bucket policy statements the role needs on buckets in other accounts.
 """
 
 from __future__ import annotations
@@ -285,12 +286,13 @@ def recipe_stack_name(recipe_name: str) -> str:
     return f"ec2-job-runner-recipe-{recipe_name}"
 
 
-def instance_profile_template(recipe_name: str) -> dict:
-    """CloudFormation template: a role and instance profile for one recipe, with only what Session Manager needs.
+def instance_profile_template(recipe_name: str, statements: list[dict] = ()) -> dict:
+    """CloudFormation template: a role and instance profile for one recipe, with what Session Manager needs plus the
+    recipe's own statements (its [role] section), if any.
 
     Both use the path /ec2-job-runner/, so one iam:PassRole statement on role/ec2-job-runner/* covers every recipe."""
     name = role_name(recipe_name)
-    return {
+    template = {
         "AWSTemplateFormatVersion": "2010-09-09",
         "Description": f"ec2-job-runner: instance role for the {recipe_name} recipe",
         "Resources": {
@@ -323,6 +325,11 @@ def instance_profile_template(recipe_name: str) -> dict:
             "RoleArn": {"Value": {"Fn::GetAtt": ["Role", "Arn"]}},
         },
     }
+    if statements:
+        template["Resources"]["Role"]["Properties"]["Policies"] = [
+            {"PolicyName": recipe_name, "PolicyDocument": {"Version": "2012-10-17", "Statement": list(statements)}}
+        ]
+    return template
 
 
 def _stack_failure(cfn, stack_name: str) -> str:
@@ -367,12 +374,12 @@ def deploy_stack(cfn, stack_name: str, template: dict, tags: list[dict], capabil
     return {o["OutputKey"]: o["OutputValue"] for o in stack.get("Outputs", [])}
 
 
-def create_instance_profile(session, recipe_name: str, tags: list[dict]) -> str:
+def create_instance_profile(session, recipe_name: str, tags: list[dict], statements: list[dict] = ()) -> str:
     """Create or update the recipe's role stack; returns the instance profile name."""
     outputs = deploy_stack(
         session.client("cloudformation"),
         recipe_stack_name(recipe_name),
-        instance_profile_template(recipe_name),
+        instance_profile_template(recipe_name, statements),
         tags,
         ["CAPABILITY_NAMED_IAM"],
     )
@@ -418,15 +425,41 @@ def choose_instance_profile(iam, given: str | None, recorded: str | None = None,
     return describe_instance_profile(iam, name)
 
 
-def check_role(iam, role_name: str) -> list[str]:
-    """Warnings about the role (best effort)."""
-    attached = iam.list_attached_role_policies(RoleName=role_name)["AttachedPolicies"]
+def _as_list(value) -> list:
+    return [value] if isinstance(value, str) else list(value)
+
+
+def check_role(iam, role: dict, statements: list[dict] = ()) -> list[str]:
+    """Warnings about the role (best effort): no Session Manager policy, or missing what the recipe's statements
+    allow (by IAM's policy simulator, so only the role's own policies count, not bucket policies)."""
+    warnings = []
+    attached = iam.list_attached_role_policies(RoleName=role["RoleName"])["AttachedPolicies"]
     if not any(p["PolicyArn"] == SSM_CORE_POLICY for p in attached):
-        return [
-            f"Role {role_name} doesn't have AmazonSSMManagedInstanceCore attached. Without it (or equivalent "
+        warnings.append(
+            f"Role {role['RoleName']} doesn't have AmazonSSMManagedInstanceCore attached. Without it (or equivalent "
             "permissions) instances won't register with Session Manager and you won't be able to connect."
-        ]
-    return []
+        )
+    denied = []
+    for statement in statements:
+        if statement["Effect"] != "Allow":
+            continue
+        try:
+            results = iam.simulate_principal_policy(
+                PolicySourceArn=role["Arn"],
+                ActionNames=_as_list(statement["Action"]),
+                ResourceArns=_as_list(statement["Resource"]),
+            )["EvaluationResults"]
+        except ClientError as e:
+            return warnings + [f"Couldn't check the role's permissions ({e.response['Error']['Code']})."]
+        for result in results:
+            decisions = {
+                r["EvalResourceName"]: r["EvalResourceDecision"] for r in result.get("ResourceSpecificResults", [])
+            }
+            decisions = decisions or {result["EvalResourceName"]: result["EvalDecision"]}
+            denied += [f"{result['EvalActionName']} on {arn}" for arn, d in decisions.items() if d != "allowed"]
+    if denied:
+        warnings.append(f"Role {role['RoleName']} isn't allowed what the recipe needs: {'; '.join(denied)}")
+    return warnings
 
 
 def pass_role_statement(role_arn: str, recipe_name: str) -> dict:
@@ -455,6 +488,7 @@ def setup_recipe(
     tags: list[dict],
     ignore_saved: bool = False,
     account: str = "",
+    role_statements: list[dict] = (),
 ) -> RecipeAccountConfig:
     ui.heading(f"{recipe_name} settings")
     ssm = session.client("ssm")
@@ -469,8 +503,11 @@ def setup_recipe(
     stack_name = None
     if create:
         stack_name = recipe_stack_name(recipe_name)
-        name = create_instance_profile(session, recipe_name, tags)
-        ui.note("Instance profile", name, f"in stack {stack_name}; Session Manager access only")
+        name = create_instance_profile(session, recipe_name, tags, role_statements)
+        access = (
+            "Session Manager and the recipe's [role] permissions" if role_statements else "Session Manager access only"
+        )
+        ui.note("Instance profile", name, f"in stack {stack_name}; {access}")
         chosen = describe_instance_profile(iam, name)
     else:
         chosen = choose_instance_profile(iam, instance_profile, recorded, recipe_param(recipe_name))
@@ -481,7 +518,7 @@ def setup_recipe(
         raise UserError(f"Instance profile {chosen['InstanceProfileName']} has no role.")
     role = roles[0]
     ui.note("Role", role["Arn"])
-    for warning in check_role(iam, role["RoleName"]):
+    for warning in check_role(iam, role, role_statements):
         ui.warn(warning)
     config = RecipeAccountConfig(
         instance_profile=chosen["InstanceProfileName"],
@@ -608,3 +645,50 @@ def print_pass_role_statement(role_arn: str, recipe_name: str, permission_sets: 
         + "[/dim]\n"
     )
     print(json.dumps(statement, indent=2))
+
+
+# --- Buckets in other accounts ----------------------------------------------------------------------------
+
+_S3_ARN = re.compile(r"^arn:aws:s3:::([^/*]+)")
+
+
+def bucket_policy_statements(role_arn: str, statements: list[dict], skip_buckets: set[str]) -> dict[str, list[dict]]:
+    """Bucket name -> the statements its bucket policy needs so the role can do what the recipe's statements allow
+    there. For buckets in other accounts: IAM in this account can't grant access to them on its own."""
+    by_bucket: dict[str, list[dict]] = {}
+    for statement in statements:
+        if statement["Effect"] != "Allow":
+            continue
+        resources: dict[str, list[str]] = {}
+        for resource in _as_list(statement["Resource"]):
+            match = _S3_ARN.match(resource)
+            if match and match[1] not in skip_buckets:
+                resources.setdefault(match[1], []).append(resource)
+        for bucket, arns in resources.items():
+            entry = {"Effect": "Allow", "Principal": {"AWS": role_arn}, "Action": statement["Action"]}
+            entry["Resource"] = arns[0] if len(arns) == 1 else arns
+            if statement.get("Sid"):
+                entry = {"Sid": f"EC2JobRunner{statement['Sid']}", **entry}
+            by_bucket.setdefault(bucket, []).append(entry)
+    return by_bucket
+
+
+def print_bucket_policies(session, role_arn: str, statements: list[dict]) -> None:
+    """Print the bucket policy statements needed for buckets the recipe uses that aren't in this account."""
+    if not statements:
+        return
+    try:
+        own = {b["Name"] for b in session.client("s3").list_buckets()["Buckets"]}
+    except ClientError:
+        own = set()
+    by_bucket = bucket_policy_statements(role_arn, statements, own)
+    if not by_bucket:
+        return
+    ui.heading("Buckets in other accounts")
+    ui.info(
+        "The role's own policy isn't enough for buckets in another account: their bucket policies must allow it too. "
+        "Add these statements in the bucket owners' accounts, unless a bucket's policy already allows this account."
+    )
+    for bucket, entries in by_bucket.items():
+        ui.info(f"\n[bold]{escape(bucket)}[/bold]")
+        print(json.dumps(entries if len(entries) > 1 else entries[0], indent=2))

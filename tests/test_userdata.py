@@ -50,6 +50,13 @@ def test_command_env_and_setup_are_base64_encoded():
     assert "ec2-job-command.sh" in job_script
 
 
+def test_setup_script_sees_job_env():
+    user_data = _render(setup_script="echo $S3_TEST_BUCKET")
+    assert user_data.index(". /home/ubuntu/ec2-job.env") < user_data.index(
+        'bash -euxo pipefail "$STATE/recipe-setup.sh"'
+    )
+
+
 def test_no_command_means_interactive():
     _, command, _, _ = _decoded_blobs(_render(command=""))
     assert command == ""
@@ -78,7 +85,11 @@ def test_rejects_oversized_user_data():
 
 @pytest.mark.skipif(not shutil.which("bash"), reason="needs bash")
 def test_scripts_are_valid_bash(tmp_path):
+    from ec2_job_runner.recipe import list_recipes, load_recipe
+
     user_data = _render(terminate_when_done=True) + _render(multiplexer="tmux") + _render(multiplexer="none")
+    for name in list_recipes():
+        user_data += _render(setup_script=load_recipe(name).setup_script)
     for i, script in enumerate([user_data, *_decoded_blobs(user_data)]):
         path = tmp_path / f"script{i}.sh"
         path.write_text(script)
