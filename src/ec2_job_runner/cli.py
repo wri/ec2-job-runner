@@ -259,7 +259,7 @@ def cmd_setup(args) -> int:
         f"as {identity.arn}.\n"
     )
     tags = [{"Key": "wri:owner", "Value": owner}, {"Key": "wri:project", "Value": "ec2-job-runner"}]
-    setup.setup_network(session, args.reconfigure_network, tags)
+    setup.setup_network(session, args.reconfigure_network, tags, args.network, args.vpc_id)
     config = setup.setup_profile(session, profile.name, args.instance_profile)
     setup.print_next_steps(config, profile.name)
     return 0
@@ -341,6 +341,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("job_profile", metavar="PROFILE", help="job profile to set up")
     p.add_argument("--instance-profile", help="existing instance profile to use (default: pick from a list)")
     p.add_argument("--reconfigure-network", action="store_true", help="choose the network again")
+    p.add_argument(
+        "--network",
+        choices=["create", "existing"],
+        help="create a dedicated VPC with CloudFormation, or use an existing VPC (default: ask)",
+    )
+    p.add_argument("--vpc-id", help="existing VPC to use (implies --network existing)")
     p.set_defaults(func=cmd_setup)
 
     return parser

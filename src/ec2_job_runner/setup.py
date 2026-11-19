@@ -184,7 +184,7 @@ def _name(resource: dict) -> str:
     return next((t["Value"] for t in resource.get("Tags", []) if t["Key"] == "Name"), "")
 
 
-def choose_existing_network(ec2, tags: list[dict]) -> NetworkConfig:
+def choose_existing_network(ec2, tags: list[dict], vpc_id: str | None = None) -> NetworkConfig:
     vpcs = {v["VpcId"]: v for v in ec2.describe_vpcs()["Vpcs"]}
     subnets = ec2.describe_subnets()["Subnets"]
     tables = ec2.describe_route_tables()["RouteTables"]
@@ -198,7 +198,10 @@ def choose_existing_network(ec2, tags: list[dict]) -> NetworkConfig:
         questionary.Choice(f"{vpc_id} {_name(vpcs[vpc_id])} ({len(zs)} zones: {', '.join(sorted(zs))})", vpc_id)
         for vpc_id, zs in sorted(by_vpc.items(), key=lambda kv: -len(kv[1]))
     ]
-    vpc_id = ui.select("Which VPC?", choices, "VPC")
+    if vpc_id is None:
+        vpc_id = ui.select("Which VPC?", choices, "VPC (--vpc-id)")
+    elif vpc_id not in by_vpc:
+        raise UserError(f"{vpc_id} has no public subnets (a route to an internet gateway).")
     subnet_map = dict(sorted(by_vpc[vpc_id].items()))
 
     groups = ec2.describe_security_groups(
@@ -221,7 +224,9 @@ def choose_existing_network(ec2, tags: list[dict]) -> NetworkConfig:
     return NetworkConfig(vpc_id=vpc_id, security_group_id=group_id, subnets=subnet_map)
 
 
-def setup_network(session, reconfigure: bool, tags: list[dict]) -> NetworkConfig:
+def setup_network(
+    session, reconfigure: bool, tags: list[dict], choice: str | None = None, vpc_id: str | None = None
+) -> NetworkConfig:
     ssm = session.client("ssm")
     existing = read_param(ssm, NETWORK_PARAM)
     if existing and not reconfigure:
@@ -231,18 +236,20 @@ def setup_network(session, reconfigure: bool, tags: list[dict]) -> NetworkConfig
             f"zones {', '.join(network.subnets)}. (Use --reconfigure-network to change it.)"
         )
         return network
-    choice = ui.select(
+    if vpc_id and not choice:
+        choice = "existing"
+    choice = choice or ui.select(
         "Network for job instances:",
         [
             questionary.Choice("Create a dedicated VPC with CloudFormation (recommended)", "create"),
             questionary.Choice("Use public subnets in an existing VPC", "existing"),
         ],
-        "network",
+        "network (--network create or --network existing)",
     )
     network = (
         create_network_stack(session, tags)
         if choice == "create"
-        else choose_existing_network(session.client("ec2"), tags)
+        else choose_existing_network(session.client("ec2"), tags, vpc_id)
     )
     save_network(ssm, network)
     print(f"Saved network settings to {NETWORK_PARAM}.")
