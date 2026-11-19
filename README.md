@@ -10,7 +10,7 @@ Launch an EC2 instance, connect to it, and run long jobs on it, from Windows, WS
 - **Instances clean up after themselves**: a maximum runtime, and optionally terminate when the job finishes.
 - **Pick spot or on-demand and an instance type** from a list with live prices.
 
-Status: early development. See [PLAN.md](PLAN.md).
+Status: early development.
 
 ## Install (once)
 
