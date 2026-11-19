@@ -365,7 +365,8 @@ def cmd_terminate(args) -> int:
 
 
 def setup_rerun(args, *, network_flags: list[str], instance_profile: str, created: bool = False) -> ui.Rerun:
-    rerun = ui.base_rerun("setup", args.aws_profile, args.region).add(args.recipe, *network_flags)
+    rerun = ui.base_rerun("setup", args.aws_profile, args.region).add(args.recipe)
+    rerun.flag("--reconfigure", args.reconfigure).add(*network_flags)
     if created:
         return rerun.flag("--create-instance-profile")
     return rerun.flag("--instance-profile", instance_profile)
@@ -385,13 +386,19 @@ def cmd_setup(args) -> int:
         ui.note("Signed in as", identity.arn)
     owner = owner_from_identity(identity) or "unknown"
     tags = [{"Key": "wri:owner", "Value": owner}, {"Key": "wri:project", "Value": "ec2-job-runner"}]
-    network, configured = setup.setup_network(session, args.reconfigure_network, tags, args.network, args.vpc_id)
-    config = setup.setup_recipe(session, recipe.name, args.instance_profile, args.create_instance_profile, tags)
+    if args.reconfigure:
+        ui.note("Saved settings", "ignored; asking again and replacing them", "--reconfigure")
+    network, configured = setup.setup_network(
+        session, args.reconfigure or args.reconfigure_network, tags, args.network, args.vpc_id
+    )
+    config = setup.setup_recipe(
+        session, recipe.name, args.instance_profile, args.create_instance_profile, tags, ignore_saved=args.reconfigure
+    )
     setup.print_next_steps(config, recipe.name)
 
     network_flags: list[str] = []
     if configured:
-        network_flags = ["--reconfigure-network"] if args.reconfigure_network else []
+        network_flags = ["--reconfigure-network"] if args.reconfigure_network and not args.reconfigure else []
         network_flags += ["--network", "create"] if network.stack_name else ["--vpc-id", network.vpc_id]
     created = bool(config.stack_name) and (args.create_instance_profile or not args.instance_profile)
     setup_rerun(args, network_flags=network_flags, instance_profile=config.instance_profile, created=created).show()
@@ -488,7 +495,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="create (or update) a role for the recipe with CloudFormation, with Session Manager access only",
     )
-    p.add_argument("--reconfigure-network", action="store_true", help="choose the network again")
+    p.add_argument(
+        "--reconfigure",
+        action="store_true",
+        help="ignore the saved network and instance profile, ask again, and replace them",
+    )
+    p.add_argument("--reconfigure-network", action="store_true", help="choose the network again (shared by recipes)")
     p.add_argument(
         "--network",
         choices=["create", "existing"],

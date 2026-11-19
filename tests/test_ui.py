@@ -158,3 +158,9 @@ def test_setup_rerun_after_creating_the_role():
 def test_setup_profile_flags_are_exclusive():
     with pytest.raises(SystemExit):
         parse_args(["setup", "hello-world", "--instance-profile", "x", "--create-instance-profile"])
+
+
+def test_setup_rerun_keeps_reconfigure():
+    args = parse_args(["setup", "hello-world", "--reconfigure"])
+    rerun = setup_rerun(args, network_flags=["--network", "create"], instance_profile="p", created=True)
+    assert rerun.text() == "ec2-job setup hello-world --reconfigure --network create --create-instance-profile"

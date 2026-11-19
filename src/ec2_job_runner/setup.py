@@ -245,7 +245,7 @@ def setup_network(
         ui.note(
             "Network",
             f"{network.vpc_id}, security group {network.security_group_id}, zones {', '.join(network.subnets)}",
-            "already set up; change with --reconfigure-network",
+            "saved; change with --reconfigure-network",
         )
         return network, False
     if vpc_id and not choice:
@@ -431,12 +431,17 @@ def pass_role_statement(role_arn: str, recipe_name: str) -> dict:
 
 
 def setup_recipe(
-    session, recipe_name: str, instance_profile: str | None, create: bool, tags: list[dict]
+    session,
+    recipe_name: str,
+    instance_profile: str | None,
+    create: bool,
+    tags: list[dict],
+    ignore_saved: bool = False,
 ) -> RecipeAccountConfig:
     ui.heading(f"Instance profile for {recipe_name}")
     ssm = session.client("ssm")
     iam = session.client("iam")
-    current = load_recipe_config(ssm, recipe_name)
+    current = None if ignore_saved else load_recipe_config(ssm, recipe_name)
     recorded = current.instance_profile if current else None
     if not create and not instance_profile and not recorded:
         choice = ui.resolve_choice(
