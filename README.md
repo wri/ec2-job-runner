@@ -44,6 +44,16 @@ chosen branch (default `master`; change with `--env CARBON_BUDGET_BRANCH=<branch
 `run-model` runs the model in the container, using the instance profile for S3. Without arguments it opens a shell in
 the container.
 
+A quick test that uploads (it preprocesses one tile of tree cover loss from fires, an input to the model):
+
+```
+ec2-job run carbon-budget --spot --size small -- \
+  run-model python -m data_prep.mp_prep_other_inputs_annual -l 00N_110E -d 20267777 -p tclf -ln "Test run"
+```
+
+`-d` replaces the last 8 characters of the output folder, which here is `.../tree_cover_loss_fires/20260317/processed/`,
+so the tile lands in `.../tree_cover_loss_fires/20260317/p20267777/`. Compare it with the one in `processed/`.
+
 A two-tile test without uploads:
 
 ```
