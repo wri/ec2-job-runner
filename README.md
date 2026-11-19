@@ -30,8 +30,9 @@ Status: early development. See [PLAN.md](PLAN.md).
 ec2-job --aws-profile <profile> run hello-world --spot --terminate-when-done
 ```
 
-This launches a `t3.micro`, connects you to its tmux session, prints the instance's AWS identity (its instance
-profile's role, not you) and lists an S3 bucket, then terminates the instance two minutes later.
+This launches a `t3.micro`, connects you to its tmux session and prints the instance's AWS identity (its instance
+profile's role, not you), then terminates the instance two minutes later. Add `--env S3_TEST_BUCKET=<bucket>` to
+also check the role can list a bucket.
 Detach with `Ctrl-b d`; the job keeps running.
 
 ## Commands
@@ -79,11 +80,15 @@ Leave out the recipe to pick one from a list.
 1. **Network**, shared by all recipes: creates a small VPC with CloudFormation (stack `ec2-job-runner-network`:
    public subnets in each zone, an S3 gateway endpoint, and a security group with no inbound rules), or uses public
    subnets in an existing VPC.
-2. **Instance profile** for the recipe: pick an existing one. Its role needs `AmazonSSMManagedInstanceCore`
-   plus whatever the jobs need (for example S3).
+2. **Instance profile** for the recipe: create a role with CloudFormation (stack
+   `ec2-job-runner-recipe-<recipe>`, role and instance profile `ec2-job-runner-<recipe>` under the IAM path
+   `/ec2-job-runner/`), or pick an existing instance profile. A created role has only
+   `AmazonSSMManagedInstanceCore`, which is all hello-world needs. An existing one needs that plus whatever the jobs
+   need (for example S3). Use `--create-instance-profile` or `--instance-profile <name>` to skip the question.
 3. Saves both to SSM parameters under `/ec2-job-runner/`, which users read.
 4. Prints the `iam:PassRole` statement to add to the users' permission set. AWS requires it to launch an instance
-   with a role; it doesn't let users read or change IAM.
+   with a role; it doesn't let users read or change IAM. For roles setup creates, one statement on
+   `role/ec2-job-runner/*` covers every recipe, so it's added once per account.
 
 ## Development
 

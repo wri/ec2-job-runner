@@ -2,7 +2,8 @@
 
 1. Network (shared by all recipes): create a small dedicated VPC with CloudFormation, or use public subnets in an
    existing VPC plus a security group with no inbound rules.
-2. Instance profile for this recipe: choose an existing one.
+2. Instance profile for this recipe: create a role with CloudFormation (stack ec2-job-runner-recipe-<recipe>), or
+   choose an existing instance profile.
 3. Record both in SSM parameters, which users read.
 4. Print the iam:PassRole statement the users' permission set needs.
 """
@@ -10,6 +11,8 @@
 from __future__ import annotations
 
 import json
+
+from botocore.exceptions import ClientError, WaiterError
 
 from . import ui
 from .aws import UserError
@@ -26,6 +29,7 @@ from .config import (
 
 NETWORK_STACK = "ec2-job-runner-network"
 SECURITY_GROUP_NAME = "ec2-job-runner"
+ROLE_PATH = "/ec2-job-runner/"
 SSM_CORE_POLICY = "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"
 
 
@@ -260,6 +264,114 @@ def setup_network(
 # --- Instance profile --------------------------------------------------------------------------------------
 
 
+def role_name(recipe_name: str) -> str:
+    return f"ec2-job-runner-{recipe_name}"
+
+
+def recipe_stack_name(recipe_name: str) -> str:
+    return f"ec2-job-runner-recipe-{recipe_name}"
+
+
+def instance_profile_template(recipe_name: str) -> dict:
+    """CloudFormation template: a role and instance profile for one recipe, with only what Session Manager needs.
+
+    Both use the path /ec2-job-runner/, so one iam:PassRole statement on role/ec2-job-runner/* covers every recipe."""
+    name = role_name(recipe_name)
+    return {
+        "AWSTemplateFormatVersion": "2010-09-09",
+        "Description": f"ec2-job-runner: instance role for the {recipe_name} recipe",
+        "Resources": {
+            "Role": {
+                "Type": "AWS::IAM::Role",
+                "Properties": {
+                    "RoleName": name,
+                    "Path": ROLE_PATH,
+                    "Description": f"ec2-job-runner instances running the {recipe_name} recipe",
+                    "AssumeRolePolicyDocument": {
+                        "Version": "2012-10-17",
+                        "Statement": [
+                            {
+                                "Effect": "Allow",
+                                "Principal": {"Service": "ec2.amazonaws.com"},
+                                "Action": "sts:AssumeRole",
+                            }
+                        ],
+                    },
+                    "ManagedPolicyArns": [SSM_CORE_POLICY],
+                },
+            },
+            "InstanceProfile": {
+                "Type": "AWS::IAM::InstanceProfile",
+                "Properties": {"InstanceProfileName": name, "Path": ROLE_PATH, "Roles": [{"Ref": "Role"}]},
+            },
+        },
+        "Outputs": {
+            "InstanceProfileName": {"Value": {"Ref": "InstanceProfile"}},
+            "RoleArn": {"Value": {"Fn::GetAtt": ["Role", "Arn"]}},
+        },
+    }
+
+
+def _stack_failure(cfn, stack_name: str) -> str:
+    """The first failure reason in the stack's events, for error messages."""
+    events = cfn.describe_stack_events(StackName=stack_name)["StackEvents"]
+    failed = [e for e in reversed(events) if e["ResourceStatus"].endswith("_FAILED") and e.get("ResourceStatusReason")]
+    return (
+        f"{failed[0]['LogicalResourceId']}: {failed[0]['ResourceStatusReason']}" if failed else "see the stack's events"
+    )
+
+
+def deploy_stack(cfn, stack_name: str, template: dict, tags: list[dict], capabilities: list[str]) -> dict[str, str]:
+    """Create the stack, or update it if it exists. Returns its outputs."""
+    body = json.dumps(template)
+    try:
+        status = cfn.describe_stacks(StackName=stack_name)["Stacks"][0]["StackStatus"]
+    except ClientError:
+        status = None
+    if status == "ROLLBACK_COMPLETE":
+        raise UserError(f"Stack {stack_name} failed to create earlier. Delete it in CloudFormation and rerun setup.")
+    try:
+        if status is None:
+            cfn.create_stack(StackName=stack_name, TemplateBody=body, Tags=tags, Capabilities=capabilities)
+            action, waiter = "Creating", "stack_create_complete"
+        else:
+            try:
+                cfn.update_stack(StackName=stack_name, TemplateBody=body, Tags=tags, Capabilities=capabilities)
+            except ClientError as e:
+                if "No updates are to be performed" not in str(e):
+                    raise
+                ui.info(f"  Stack {stack_name} is already up to date.")
+                action, waiter = None, None
+            else:
+                action, waiter = "Updating", "stack_update_complete"
+        if waiter:
+            with ui.status(f"{action} CloudFormation stack {stack_name}..."):
+                cfn.get_waiter(waiter).wait(StackName=stack_name)
+            ui.info(f"  {action.replace('ing', 'ed')} stack {stack_name}.")
+    except WaiterError as e:
+        raise UserError(f"Stack {stack_name} failed: {_stack_failure(cfn, stack_name)}") from e
+    stack = cfn.describe_stacks(StackName=stack_name)["Stacks"][0]
+    return {o["OutputKey"]: o["OutputValue"] for o in stack.get("Outputs", [])}
+
+
+def create_instance_profile(session, recipe_name: str, tags: list[dict]) -> str:
+    """Create or update the recipe's role stack; returns the instance profile name."""
+    outputs = deploy_stack(
+        session.client("cloudformation"),
+        recipe_stack_name(recipe_name),
+        instance_profile_template(recipe_name),
+        tags,
+        ["CAPABILITY_NAMED_IAM"],
+    )
+    return outputs["InstanceProfileName"]
+
+
+PROFILE_CHOICES = [
+    ("Create a role for this recipe with CloudFormation (recommended)", "create"),
+    ("Use an existing instance profile", "existing"),
+]
+
+
 def describe_instance_profile(iam, name: str) -> dict:
     try:
         return iam.get_instance_profile(InstanceProfileName=name)["InstanceProfile"]
@@ -301,22 +413,46 @@ def check_role(iam, role_name: str) -> list[str]:
 
 
 def pass_role_statement(role_arn: str, recipe_name: str) -> dict:
-    sid = "EC2JobRunnerPassRole" + "".join(part.capitalize() for part in recipe_name.split("-"))
+    """For a role setup created, one statement covering every role it creates (all under the same path), so the
+    permission set only needs changing once. For another role, a statement for just that role."""
+    if f":role{ROLE_PATH}" in role_arn:
+        sid = "EC2JobRunnerPassRoles"
+        resource = role_arn.split(":role/")[0] + f":role{ROLE_PATH}*"
+    else:
+        sid = "EC2JobRunnerPassRole" + "".join(part.capitalize() for part in recipe_name.split("-"))
+        resource = role_arn
     return {
         "Sid": sid,
         "Effect": "Allow",
         "Action": "iam:PassRole",
-        "Resource": role_arn,
+        "Resource": resource,
         "Condition": {"StringEquals": {"iam:PassedToService": "ec2.amazonaws.com"}},
     }
 
 
-def setup_recipe(session, recipe_name: str, instance_profile: str | None) -> RecipeAccountConfig:
+def setup_recipe(
+    session, recipe_name: str, instance_profile: str | None, create: bool, tags: list[dict]
+) -> RecipeAccountConfig:
     ui.heading(f"Instance profile for {recipe_name}")
     ssm = session.client("ssm")
     iam = session.client("iam")
     current = load_recipe_config(ssm, recipe_name)
-    chosen = choose_instance_profile(iam, instance_profile, current.instance_profile if current else None)
+    recorded = current.instance_profile if current else None
+    if not create and not instance_profile and not recorded:
+        choice = ui.resolve_choice(
+            "Instance profile", None, PROFILE_CHOICES, flag="--create-instance-profile or --instance-profile"
+        )
+        create = choice == "create"
+    stack_name = None
+    if create:
+        stack_name = recipe_stack_name(recipe_name)
+        name = create_instance_profile(session, recipe_name, tags)
+        ui.note("Instance profile", name, f"in stack {stack_name}; Session Manager access only")
+        chosen = describe_instance_profile(iam, name)
+    else:
+        chosen = choose_instance_profile(iam, instance_profile, recorded)
+        if current and current.stack_name and chosen["InstanceProfileName"] == current.instance_profile:
+            stack_name = current.stack_name
     roles = chosen.get("Roles", [])
     if not roles:
         raise UserError(f"Instance profile {chosen['InstanceProfileName']} has no role.")
@@ -324,7 +460,9 @@ def setup_recipe(session, recipe_name: str, instance_profile: str | None) -> Rec
     ui.note("Role", role["Arn"])
     for warning in check_role(iam, role["RoleName"]):
         ui.warn(warning)
-    config = RecipeAccountConfig(instance_profile=chosen["InstanceProfileName"], role_arn=role["Arn"])
+    config = RecipeAccountConfig(
+        instance_profile=chosen["InstanceProfileName"], role_arn=role["Arn"], stack_name=stack_name
+    )
     save_recipe_config(ssm, recipe_name, config)
     ui.info(f"  Saved {recipe_name} settings to {recipe_param(recipe_name)}.")
     return config
@@ -339,7 +477,15 @@ def print_next_steps(config: RecipeAccountConfig, recipe_name: str) -> None:
         "attach a role to an instance; it doesn't let users read or change IAM.\n"
     )
     print(json.dumps(statement, indent=2))
-    print(
-        "\nAlso make sure the role can reach the S3 buckets the jobs use (including bucket policies in other\n"
-        "accounts)."
-    )
+    if statement["Sid"] == "EC2JobRunnerPassRoles":
+        print("\nIt covers every role setup creates, so if it's already there, there's nothing to do.")
+    if config.stack_name:
+        print(
+            f"\nThe role only has Session Manager access. Delete the {config.stack_name} stack to remove it\n"
+            "(after pointing the recipe at another instance profile)."
+        )
+    else:
+        print(
+            "\nAlso make sure the role can reach the S3 buckets the jobs use (including bucket policies in other\n"
+            "accounts)."
+        )

@@ -4,7 +4,7 @@
 # in a few minutes for about a cent.
 
 name = "hello-world"
-description = "Minimal example: prints who the instance is and lists an S3 bucket"
+description = "Minimal example: prints who the instance is (and lists an S3 bucket if you set S3_TEST_BUCKET)"
 project_tag = "ec2-job-runner-hello-world"
 
 [instance]
@@ -23,6 +23,7 @@ script = ""
 
 [run]
 # Run by `ec2-job run hello-world` when no command is given after `--`.
+# Needs no permissions beyond Session Manager. Add --env S3_TEST_BUCKET=<bucket> to also test S3 access.
 default_command = """
 TOKEN=$(curl -s -X PUT http://169.254.169.254/latest/api/token -H "X-aws-ec2-metadata-token-ttl-seconds: 60")
 TYPE=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/instance-type)
@@ -30,8 +31,10 @@ echo "Hello from $(hostname) ($TYPE)"
 echo
 echo "AWS identity (should be the instance profile's role, not a person):"
 aws sts get-caller-identity
-echo
-BUCKET=${S3_TEST_BUCKET:-gfw2-data}
-echo "First few entries in s3://$BUCKET/:"
-aws s3 ls "s3://$BUCKET/" | head -5 || echo "Couldn't list s3://$BUCKET/ with this instance profile."
+if [ -n "$S3_TEST_BUCKET" ]; then
+  echo
+  echo "First few entries in s3://$S3_TEST_BUCKET/:"
+  aws s3 ls "s3://$S3_TEST_BUCKET/" | head -5
+  [ "${PIPESTATUS[0]}" = 0 ] || echo "Couldn't list s3://$S3_TEST_BUCKET/ with this instance profile."
+fi
 """

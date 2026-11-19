@@ -32,6 +32,7 @@ class NetworkConfig:
 class RecipeAccountConfig:
     instance_profile: str
     role_arn: str | None = None
+    stack_name: str | None = None  # set when setup created the role with CloudFormation
     extra: dict = field(default_factory=dict)
 
 

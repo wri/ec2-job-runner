@@ -147,3 +147,14 @@ def test_setup_recipe_is_optional_and_picked(monkeypatch):
     monkeypatch.setattr(cli, "load_recipe", lambda name: type("R", (), {"description": "", "name": name})())
     with pytest.raises(UserError, match="RECIPE"):
         resolve_recipe(parse_args(["setup"]))
+
+
+def test_setup_rerun_after_creating_the_role():
+    args = parse_args(["setup", "hello-world"])
+    rerun = setup_rerun(args, network_flags=[], instance_profile="ec2-job-runner-hello-world", created=True)
+    assert rerun.text() == "ec2-job setup hello-world --create-instance-profile"
+
+
+def test_setup_profile_flags_are_exclusive():
+    with pytest.raises(SystemExit):
+        parse_args(["setup", "hello-world", "--instance-profile", "x", "--create-instance-profile"])

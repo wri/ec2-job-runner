@@ -9,6 +9,7 @@ from ec2_job_runner.instances import build_run_instances_request, make_tags
 from ec2_job_runner.pricing import build_options, parse_on_demand_price
 from ec2_job_runner.recipe import list_recipes, load_recipe
 from ec2_job_runner.setup import (
+    instance_profile_template,
     network_from_stack_outputs,
     network_template,
     pass_role_statement,
@@ -258,3 +259,22 @@ def test_permission_set():
     arn = "arn:aws:sts::111111111111:assumed-role/AWSReservedSSO_My_Admin_Set_87bdc7cadd56d679/jane@example.org"
     assert Identity("111111111111", arn).permission_set == "My_Admin_Set"
     assert Identity("111111111111", "arn:aws:iam::111111111111:user/bob").permission_set is None
+
+
+def test_instance_profile_template():
+    template = instance_profile_template("hello-world")
+    role = template["Resources"]["Role"]["Properties"]
+    assert role["RoleName"] == "ec2-job-runner-hello-world"
+    assert role["Path"] == "/ec2-job-runner/"
+    assert role["ManagedPolicyArns"] == ["arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"]
+    assert "Policies" not in role
+    profile = template["Resources"]["InstanceProfile"]["Properties"]
+    assert profile["InstanceProfileName"] == "ec2-job-runner-hello-world"
+    assert profile["Roles"] == [{"Ref": "Role"}]
+
+
+def test_pass_role_statement_covers_all_created_roles():
+    arn = "arn:aws:iam::111111111111:role/ec2-job-runner/ec2-job-runner-hello-world"
+    statement = pass_role_statement(arn, "hello-world")
+    assert statement["Resource"] == "arn:aws:iam::111111111111:role/ec2-job-runner/*"
+    assert statement["Sid"] == "EC2JobRunnerPassRoles"
