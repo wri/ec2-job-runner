@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import sys
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -101,21 +100,22 @@ def run_instance(ec2, request: dict) -> str:
 
 def wait_until_ready(session, instance_id: str, timeout: int = 600) -> None:
     """Wait for the instance to run and register with Session Manager."""
+    from . import ui
+
     ec2 = session.client("ec2")
     ssm = session.client("ssm")
-    print(f"Waiting for {instance_id} to start...", flush=True)
-    ec2.get_waiter("instance_running").wait(InstanceIds=[instance_id], WaiterConfig={"Delay": 5, "MaxAttempts": 60})
-    print("Running. Waiting for Session Manager to connect to it", end="", flush=True)
+    with ui.status(f"Waiting for {instance_id} to start..."):
+        ec2.get_waiter("instance_running").wait(InstanceIds=[instance_id], WaiterConfig={"Delay": 5, "MaxAttempts": 60})
+    ui.info(f"  {instance_id} is running.")
     deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        info = ssm.describe_instance_information(Filters=[{"Key": "InstanceIds", "Values": [instance_id]}])
-        items = info.get("InstanceInformationList", [])
-        if items and items[0].get("PingStatus") == "Online":
-            print(" ready.", flush=True)
-            return
-        print(".", end="", flush=True)
-        time.sleep(5)
-    print(file=sys.stderr)
+    with ui.status("Waiting for it to register with Session Manager (usually 1-2 minutes)..."):
+        while time.monotonic() < deadline:
+            info = ssm.describe_instance_information(Filters=[{"Key": "InstanceIds", "Values": [instance_id]}])
+            items = info.get("InstanceInformationList", [])
+            if items and items[0].get("PingStatus") == "Online":
+                ui.info("  Session Manager is ready.")
+                return
+            time.sleep(5)
     raise UserError(
         f"{instance_id} didn't register with Session Manager within {timeout // 60} minutes.\n"
         "Check that the instance profile has AmazonSSMManagedInstanceCore and the subnet has internet access."

@@ -60,7 +60,7 @@ def load_network(ssm) -> NetworkConfig:
     if data is None:
         raise UserError(
             f"This account isn't set up for ec2-job-runner yet (no {NETWORK_PARAM} parameter).\n"
-            "An admin needs to run: ec2-job setup <profile>"
+            "An admin needs to run: ec2-job setup <recipe>"
         )
     return NetworkConfig(**data)
 

@@ -1,0 +1,106 @@
+import pytest
+
+from ec2_job_runner import ui
+from ec2_job_runner.aws import UserError, validate_owner
+from ec2_job_runner.cli import launch_rerun, parse_args, setup_rerun
+
+CHOICES = [("Spot", True), ("On-demand", False)]
+
+
+@pytest.fixture(autouse=True)
+def no_terminal(monkeypatch):
+    """Tests never have a terminal, so any attempt to prompt shows up as the no-default error."""
+    monkeypatch.setattr(ui, "interactive", lambda: False)
+    monkeypatch.setattr(ui, "assume_yes", False)
+
+
+def test_resolve_choice_uses_flag(capsys):
+    assert ui.resolve_choice("Pricing", False, CHOICES, flag="--on-demand") is False
+    assert "On-demand  (--on-demand)" in capsys.readouterr().out
+
+
+def test_resolve_choice_single_choice_needs_no_prompt(capsys):
+    assert ui.resolve_choice("Size", None, [("small", "small")], flag="--size") == "small"
+    assert "only option" in capsys.readouterr().out
+
+
+def test_resolve_choice_falls_back_to_default(capsys):
+    choice = ui.resolve_choice("Type", None, [("a", 1), ("b", 2)], flag="--type", default=2, default_reason="cheapest")
+    assert choice == 2
+    assert "cheapest; change with --type" in capsys.readouterr().out
+
+
+def test_resolve_choice_without_default_names_the_flag():
+    with pytest.raises(UserError, match="--spot or --on-demand"):
+        ui.resolve_choice("Pricing", None, CHOICES, flag="--spot or --on-demand")
+
+
+def test_resolve_choice_with_yes_takes_default_even_with_terminal(monkeypatch):
+    monkeypatch.setattr(ui, "interactive", lambda: True)
+    monkeypatch.setattr(ui, "assume_yes", True)
+    assert ui.resolve_choice("Type", None, [("a", 1), ("b", 2)], flag="--type", default=1) == 1
+
+
+def test_resolve_value(capsys):
+    assert ui.resolve_value("Max runtime", None, 4, flag="--max-hours") == 4
+    assert ui.resolve_value("Max runtime", 2.5, 4, flag="--max-hours") == 2.5
+    out = capsys.readouterr().out
+    assert "default; change with --max-hours" in out
+    assert "2.5  (--max-hours)" in out
+
+
+def test_resolve_text_validates_flag_and_requires_value():
+    assert ui.resolve_text("Owner", " A@WRI.org ", flag="--owner", validate=validate_owner) == "a@wri.org"
+    with pytest.raises(UserError, match="email"):
+        ui.resolve_text("Owner", "nope", flag="--owner", validate=validate_owner)
+    with pytest.raises(UserError, match="--owner"):
+        ui.resolve_text("Owner", None, flag="--owner")
+    assert ui.resolve_text("Owner", None, flag="--owner", default="b@wri.org") == "b@wri.org"
+
+
+def test_confirm_with_yes_skips_prompt(monkeypatch):
+    monkeypatch.setattr(ui, "assume_yes", True)
+    assert ui.confirm("Launch?") is True
+
+
+def test_rerun_quotes_and_skips_empty_values():
+    rerun = ui.Rerun("ec2-job").flag("--aws-profile", None).add("run").flag("--x", False).flag("--env", "A=b c")
+    assert rerun.text() == "ec2-job run --env 'A=b c'"
+
+
+def test_launch_rerun_includes_choices_but_not_defaults_or_yes():
+    args = parse_args(
+        [
+            "--aws-profile",
+            "land",
+            "run",
+            "hello-world",
+            "--env",
+            "N=1",
+            "--yes",
+            "--terminate-when-done",
+            "--",
+            "echo",
+            "hi there",
+        ]
+    )
+    rerun = launch_rerun(args, spot=True, instance_type="t3.micro", owner=None, command_words=args.command)
+    assert rerun.text() == (
+        "ec2-job --aws-profile land run hello-world --spot --type t3.micro --env N=1 --terminate-when-done "
+        "-- echo 'hi there'"
+    )
+
+
+def test_launch_rerun_keeps_overrides():
+    args = parse_args(["launch", "hello-world", "--max-hours", "2.0", "--project", "p", "--no-connect"])
+    rerun = launch_rerun(args, spot=False, instance_type="t3.small", owner="a@wri.org", command_words=[])
+    assert rerun.text() == (
+        "ec2-job launch hello-world --on-demand --type t3.small --max-hours 2 --owner a@wri.org --project p "
+        "--no-connect"
+    )
+
+
+def test_setup_rerun():
+    args = parse_args(["setup", "hello-world", "--region", "us-west-2"])
+    rerun = setup_rerun(args, network_flags=["--vpc-id", "vpc-123"], instance_profile="MyProfile")
+    assert rerun.text() == "ec2-job --region us-west-2 setup hello-world --vpc-id vpc-123 --instance-profile MyProfile"

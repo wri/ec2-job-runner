@@ -49,6 +49,20 @@ Detach with `Ctrl-b d`; the job keeps running.
 Useful options for `launch` and `run`: `--spot` / `--on-demand`, `--type`, `--max-hours`, `--terminate-when-done`,
 `--env KEY=VALUE`, `--owner`, `--project`, `--no-connect`, `--yes`. Run `ec2-job <command> --help` for all of them.
 
+### Options, defaults and prompts
+
+You don't have to pass any options. For each one, `ec2-job` uses the flag if you gave it. If not, it uses the default
+or the only option and prints which flag would change it. Otherwise it asks, listing the default first (for the
+instance type, that's the cheapest). `--yes` takes every default and skips the confirmation. It stops with an error
+for choices that have no default, such as spot or on-demand.
+
+Before launching, it prints the same command with your choices as flags, so you can rerun it without prompts:
+
+```
+To do this again without prompts:
+  ec2-job run hello-world --spot --type t3.micro --terminate-when-done
+```
+
 Instances are tagged `wri:owner` (your SSO email), `wri:project` (the recipe's, or `--project`), and `Name`.
 
 ## Account setup (admins, once per account)

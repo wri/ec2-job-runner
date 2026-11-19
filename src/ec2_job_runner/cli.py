@@ -1,4 +1,8 @@
-"""The `ec2-job` command."""
+"""The `ec2-job` command.
+
+Every option follows the rule in ui.py: use the flag if given, else the default (saying so), else ask. Launches and
+setup end by printing the same command with every choice as a flag, so it can be rerun without prompts.
+"""
 
 from __future__ import annotations
 
@@ -6,8 +10,9 @@ import argparse
 import shlex
 import sys
 
-import questionary
 from botocore.exceptions import ClientError, NoCredentialsError, TokenRetrievalError
+from rich.markup import escape
+from rich.table import Table
 
 from . import __version__, ui
 from .aws import UserError, get_identity, make_session, owner_from_identity, validate_owner
@@ -24,7 +29,12 @@ from .instances import (
 )
 from .pricing import LaunchOption, build_options, offered_zones, safe_on_demand_prices, spot_prices
 from .recipe import Recipe, list_recipes, load_recipe
-from .userdata import render_user_data
+from .userdata import TERMINATE_GRACE_MINUTES, render_user_data
+
+PRICING_CHOICES = [
+    ("Spot (cheaper; AWS can reclaim it, losing local data)", True),
+    ("On-demand (costs more; won't be interrupted)", False),
+]
 
 # --- Helpers ---------------------------------------------------------------------------------------------------
 
@@ -62,99 +72,151 @@ def _parse_env(pairs: list[str]) -> dict[str, str]:
     return env
 
 
-def _choose_instance(args, ec2, session, recipe: Recipe, network) -> LaunchOption:
-    # Pricing model.
-    if args.spot is None:
-        args.spot = ui.select(
-            "Pricing:",
-            [
-                questionary.Choice("Spot (cheaper; AWS can reclaim it, losing local data)", True),
-                questionary.Choice("On-demand (costs more; won't be interrupted)", False),
-            ],
-            "pricing (--spot or --on-demand)",
-        )
+def _first_line(script: str) -> str:
+    lines = script.strip().splitlines() or [""]
+    return lines[0] + (" ..." if len(lines) > 1 else "")
 
-    # Candidate instance types.
+
+def _choose_instance(args, ec2, session, recipe: Recipe, network) -> LaunchOption:
+    pricing_flag = {True: "--spot", False: "--on-demand"}.get(args.spot, "--spot or --on-demand")
+    spot = ui.resolve_choice("Pricing", args.spot, PRICING_CHOICES, flag=pricing_flag)
+
     if args.type:
         types = [args.type]
-    elif len(recipe.instance_types) == 1:
-        types = next(iter(recipe.instance_types.values()))
     else:
-        group = args.size or ui.select("Size:", list(recipe.instance_types), "size (--size)")
-        if group not in recipe.instance_types:
-            raise UserError(f"Unknown size {group!r}. Choose from: {', '.join(recipe.instance_types)}")
-        types = recipe.instance_types[group]
+        if args.size and args.size not in recipe.instance_types:
+            raise UserError(f"Unknown size {args.size!r}. Choose from: {', '.join(recipe.instance_types)}")
+        sizes = [(f"{group}: {', '.join(types)}", group) for group, types in recipe.instance_types.items()]
+        size = ui.resolve_choice("Size", args.size, sizes, flag="--size", default=sizes[0][1])
+        types = recipe.instance_types[size]
 
     zones = list(network.subnets)
-    print("Looking up prices...", flush=True)
-    zones_by_type = offered_zones(ec2, types, zones)
-    on_demand, warning = safe_on_demand_prices(session, types, session.region_name)
+    with ui.status(f"Looking up {'spot' if spot else 'on-demand'} prices for {', '.join(types)}..."):
+        zones_by_type = offered_zones(ec2, types, zones)
+        on_demand, warning = safe_on_demand_prices(session, types, session.region_name)
+        spot_by_type_zone = spot_prices(ec2, types, zones) if spot else {}
     if warning:
-        print(f"Warning: {warning}")
-    spot = spot_prices(ec2, types, zones) if args.spot else {}
-    options = build_options(types, args.spot, zones_by_type, on_demand, spot)
+        ui.warn(warning)
+    options = build_options(types, spot, zones_by_type, on_demand, spot_by_type_zone)
     if not options:
         raise UserError(f"None of {', '.join(types)} is offered in this account's zones ({', '.join(zones)}).")
 
-    if len(options) == 1 or args.yes or args.type:
+    if args.type:
+        ui.note("Instance type", _option_label(options[0]), "--type")
         return options[0]
-    choices = [questionary.Choice(f"Cheapest: {_option_label(options[0])}", options[0])]
-    choices += [questionary.Choice(_option_label(o), o) for o in options]
-    return ui.select("Instance type:", choices, "instance type (--type)")
+    choices = [(_option_label(o), o) for o in options]  # cheapest first
+    return ui.resolve_choice(
+        "Instance type", None, choices, flag="--type", default=options[0], default_reason="cheapest"
+    )
+
+
+def launch_rerun(args, *, spot: bool, instance_type: str, owner: str | None, command_words: list[str]) -> ui.Rerun:
+    """The launch/run command with every choice as a flag. Options left at their defaults are left out, except
+    pricing and instance type, which are always included because prices change. `owner` is passed only when it
+    didn't come from the SSO session."""
+    rerun = ui.base_rerun(args.cmd, args.aws_profile, args.region).add(args.recipe)
+    rerun.flag("--spot" if spot else "--on-demand").flag("--type", instance_type)
+    rerun.flag("--max-hours", f"{args.max_hours:g}" if args.max_hours else None)
+    rerun.flag("--owner", owner).flag("--project", args.project).flag("--instance-profile", args.instance_profile)
+    for pair in args.env:
+        rerun.flag("--env", pair)
+    rerun.flag("--terminate-when-done", args.terminate_when_done).flag("--no-connect", args.no_connect)
+    if command_words:
+        rerun.add("--", *command_words)
+    return rerun
 
 
 # --- Commands --------------------------------------------------------------------------------------------------
 
 
 def cmd_recipes(args) -> int:
+    table = Table(box=None, pad_edge=False)
+    table.add_column("RECIPE", style="bold")
+    table.add_column("DESCRIPTION")
     for name in list_recipes():
-        recipe = load_recipe(name)
-        print(f"{name:<20} {recipe.description}")
+        table.add_row(name, load_recipe(name).description)
+    ui.console.print(table)
     return 0
 
 
-def cmd_launch(args, command: str = "") -> int:
+def cmd_launch(args, command: str = "", command_source: str = "") -> int:
     recipe = load_recipe(args.recipe)
     session = make_session(args.aws_profile, args.region)
     ec2 = session.client("ec2")
     ssm = session.client("ssm")
 
-    identity = get_identity(session)
-    owner = validate_owner(args.owner) if args.owner else owner_from_identity(identity)
-    if not owner:
-        owner = validate_owner(ui.text("Owner email for the wri:owner tag:", "owner (--owner)"))
-    project = args.project or recipe.project_tag
+    with ui.status("Checking your AWS session..."):
+        identity = get_identity(session)
+    ui.heading(f"Launching {recipe.name} in account {identity.account} ({session.region_name})")
+    ui.note("Recipe", f"{recipe.name}: {recipe.description}")
+
+    sso_owner = owner_from_identity(identity)
+    owner = ui.resolve_text(
+        "Owner (wri:owner tag)",
+        args.owner,
+        flag="--owner",
+        default=sso_owner,
+        default_reason="your SSO email",
+        validate=validate_owner,
+    )
+    project = ui.resolve_value("Project (wri:project tag)", args.project, recipe.project_tag, flag="--project")
 
     network = load_network(ssm)
     account_config = load_recipe_config(ssm, recipe.name)
-    instance_profile = args.instance_profile or (account_config.instance_profile if account_config else None)
-    if not instance_profile:
+    recorded_profile = account_config.instance_profile if account_config else None
+    if not args.instance_profile and not recorded_profile:
         raise UserError(
             f"No instance profile is set up for {recipe.name} in this account. "
             f"An admin needs to run: ec2-job setup {recipe.name} (or pass --instance-profile)."
         )
+    instance_profile = ui.resolve_text(
+        "Instance profile",
+        args.instance_profile,
+        flag="--instance-profile",
+        default=recorded_profile,
+        default_reason="recorded by setup",
+    )
 
     option = _choose_instance(args, ec2, session, recipe, network)
-    max_hours = args.max_hours or recipe.default_max_hours
-    env = _parse_env(args.env)
 
-    print()
-    print(f"  Recipe:           {recipe.name}")
-    print(
-        f"  Instance:         {option.instance_type} in {option.availability_zone}, "
-        f"{'spot' if option.spot else 'on-demand'}, {_price(option.price)}"
-    )
-    if option.price is not None:
-        print(f"  Max runtime:      {max_hours:g} hours (at most about ${option.price * max_hours:.2f} at this price)")
-    else:
-        print(f"  Max runtime:      {max_hours:g} hours")
-    print(f"  Instance profile: {instance_profile}")
-    print(f"  Tags:             wri:owner={owner}, wri:project={project}")
+    def hours(h: float) -> str:
+        cost = f", at most about ${option.price * h:.2f} at this price" if option.price is not None else ""
+        return f"{h:g} hours{cost}"
+
+    max_hours = ui.resolve_value("Max runtime", args.max_hours, recipe.default_max_hours, flag="--max-hours", fmt=hours)
+    env = _parse_env(args.env)
+    if env:
+        ui.note("Environment", ", ".join(env), "--env")
     if command:
-        print(f"  Command:          {command.splitlines()[0]}{' ...' if len(command.splitlines()) > 1 else ''}")
-        print(f"  When done:        {'terminate the instance' if args.terminate_when_done else 'keep running'}")
-    print()
-    if not args.yes and not ui.confirm("Launch?", default=True):
+        ui.note("Command", _first_line(command), command_source)
+        ui.resolve_value(
+            "When it finishes",
+            True if args.terminate_when_done else None,
+            False,
+            flag="--terminate-when-done",
+            fmt=lambda t: (
+                f"terminate the instance ({TERMINATE_GRACE_MINUTES} minutes later)"
+                if t
+                else "keep the instance running"
+            ),
+        )
+    ui.resolve_value(
+        "After launch",
+        True if args.no_connect else None,
+        False,
+        flag="--no-connect",
+        fmt=lambda n: "don't connect" if n else "connect to the tmux session",
+    )
+
+    launch_rerun(
+        args,
+        spot=option.spot,
+        instance_type=option.instance_type,
+        owner=owner if owner != sso_owner else None,
+        command_words=args.command,
+    ).show()
+    ui.info("")
+    if not ui.confirm("Launch?", default=True):
         return 1
 
     user_data = render_user_data(
@@ -176,41 +238,52 @@ def cmd_launch(args, command: str = "") -> int:
         tags=make_tags(recipe.name, owner, project),
         root_volume_gb=recipe.root_volume_gb,
     )
-    instance_id = run_instance(ec2, request)
-    print(f"Launched {instance_id}.")
+    with ui.status("Launching..."):
+        instance_id = run_instance(ec2, request)
+    ui.info(f"[green]Launched {instance_id}.[/green]")
+    connect_rerun = ui.base_rerun("connect", args.aws_profile, args.region).add(instance_id)
     if args.no_connect:
-        profile_flag = f" --aws-profile {args.aws_profile}" if args.aws_profile else ""
-        print(f"Connect with: ec2-job{profile_flag} connect {instance_id}")
+        connect_rerun.show("Connect with")
         return 0
     wait_until_ready(session, instance_id)
-    return connect(instance_id, session.region_name, args.aws_profile)
+    return connect(instance_id, session.region_name, args.aws_profile, args.region)
 
 
 def cmd_run(args) -> int:
     recipe = load_recipe(args.recipe)
-    command = command_to_script(args.command) or recipe.default_command
+    command = command_to_script(args.command)
+    source = "after --"
+    if not command:
+        command, source = recipe.default_command, "recipe default; change with -- COMMAND"
     if not command:
         raise UserError(f"No command given and the {recipe.name} recipe has no default command.")
-    return cmd_launch(args, command=command)
+    return cmd_launch(args, command=command, command_source=source)
 
 
-def _pick_instance(args, ec2, owner: str | None, action: str):
+def _instance_title(i) -> str:
+    return f"{i.instance_id}  {i.recipe}  {i.instance_type}  {i.state}  up {i.uptime_hours:.1f}h"
+
+
+def _pick_instance(args, ec2, owner: str | None):
     if args.instance_id:
-        return get_job_instance(ec2, args.instance_id)
+        instance = get_job_instance(ec2, args.instance_id)
+        ui.note("Instance", _instance_title(instance))
+        return instance
     instances = find_job_instances(ec2, owner)
     if not instances:
         raise UserError("You have no running ec2-job-runner instances.")
-    if len(instances) == 1:
+    choices = [(_instance_title(i), i) for i in instances]
+    if len(choices) == 1:
+        ui.note("Instance", choices[0][0], "your only instance")
         return instances[0]
-    choices = [questionary.Choice(f"{i.instance_id}  {i.name}  {i.instance_type}  {i.state}", i) for i in instances]
-    return ui.select(f"Which instance to {action}?", choices, "instance ID")
+    return ui.resolve_choice("Instance", None, choices, flag="the INSTANCE_ID argument")
 
 
 def cmd_connect(args) -> int:
     session = make_session(args.aws_profile, args.region)
     ec2 = session.client("ec2")
-    instance = _pick_instance(args, ec2, owner_from_identity(get_identity(session)), "connect to")
-    return connect(instance.instance_id, session.region_name, args.aws_profile)
+    instance = _pick_instance(args, ec2, owner_from_identity(get_identity(session)))
+    return connect(instance.instance_id, session.region_name, args.aws_profile, args.region)
 
 
 def cmd_list(args) -> int:
@@ -218,33 +291,41 @@ def cmd_list(args) -> int:
     owner = None if args.all else owner_from_identity(get_identity(session))
     instances = find_job_instances(session.client("ec2"), owner)
     if not instances:
-        print("No running ec2-job-runner instances" + ("" if args.all else " owned by you (try --all)") + ".")
+        ui.info("No running ec2-job-runner instances" + ("" if args.all else " owned by you (try --all)") + ".")
         return 0
-    header = (
-        f"{'INSTANCE':<20} {'RECIPE':<16} {'TYPE':<14} {'PRICING':<9} {'STATE':<9} {'ZONE':<11} {'UPTIME':>7}  OWNER"
-    )
-    print(header)
+    table = Table(box=None, pad_edge=False)
+    for column in ("INSTANCE", "RECIPE", "TYPE", "PRICING", "STATE", "ZONE", "UPTIME", "OWNER"):
+        table.add_column(column, justify="right" if column == "UPTIME" else "left")
     for i in instances:
-        print(
-            f"{i.instance_id:<20} {i.recipe:<16} {i.instance_type:<14} {'spot' if i.spot else 'on-demand':<9} "
-            f"{i.state:<9} {i.zone:<11} {i.uptime_hours:>6.1f}h  {i.owner}"
+        table.add_row(
+            i.instance_id,
+            i.recipe,
+            i.instance_type,
+            "spot" if i.spot else "on-demand",
+            i.state,
+            i.zone,
+            f"{i.uptime_hours:.1f}h",
+            i.owner,
         )
+    ui.console.print(table)
     return 0
 
 
 def cmd_terminate(args) -> int:
     session = make_session(args.aws_profile, args.region)
     ec2 = session.client("ec2")
-    instance = _pick_instance(args, ec2, owner_from_identity(get_identity(session)), "terminate")
-    print(
-        f"{instance.instance_id}  {instance.name}  {instance.instance_type}  up {instance.uptime_hours:.1f}h  "
-        f"owner {instance.owner}"
-    )
-    if not args.yes and not ui.confirm("Terminate it? Anything on its disks is lost.", default=False):
+    instance = _pick_instance(args, ec2, owner_from_identity(get_identity(session)))
+    ui.note("Owner", instance.owner)
+    if not ui.confirm("Terminate it? Anything on its disks is lost.", default=False):
         return 1
     ec2.terminate_instances(InstanceIds=[instance.instance_id])
-    print(f"Terminating {instance.instance_id}.")
+    ui.info(f"Terminating {instance.instance_id}.")
     return 0
+
+
+def setup_rerun(args, *, network_flags: list[str], instance_profile: str) -> ui.Rerun:
+    rerun = ui.base_rerun("setup", args.aws_profile, args.region).add(args.recipe, *network_flags)
+    return rerun.flag("--instance-profile", instance_profile)
 
 
 def cmd_setup(args) -> int:
@@ -252,16 +333,21 @@ def cmd_setup(args) -> int:
 
     recipe = load_recipe(args.recipe)
     session = make_session(args.aws_profile, args.region)
-    identity = get_identity(session)
+    with ui.status("Checking your AWS session..."):
+        identity = get_identity(session)
+    ui.heading(f"Setting up account {identity.account} ({session.region_name}) for the {recipe.name} recipe")
+    ui.note("Signed in as", identity.arn)
     owner = owner_from_identity(identity) or "unknown"
-    print(
-        f"Setting up account {identity.account} ({session.region_name}) for the {recipe.name} recipe "
-        f"as {identity.arn}.\n"
-    )
     tags = [{"Key": "wri:owner", "Value": owner}, {"Key": "wri:project", "Value": "ec2-job-runner"}]
-    setup.setup_network(session, args.reconfigure_network, tags, args.network, args.vpc_id)
+    network, configured = setup.setup_network(session, args.reconfigure_network, tags, args.network, args.vpc_id)
     config = setup.setup_recipe(session, recipe.name, args.instance_profile)
     setup.print_next_steps(config, recipe.name)
+
+    network_flags: list[str] = []
+    if configured:
+        network_flags = ["--reconfigure-network"] if args.reconfigure_network else []
+        network_flags += ["--network", "create"] if network.stack_name else ["--vpc-id", network.vpc_id]
+    setup_rerun(args, network_flags=network_flags, instance_profile=config.instance_profile).show()
     return 0
 
 
@@ -304,7 +390,9 @@ def build_parser() -> argparse.ArgumentParser:
             "--terminate-when-done", action="store_true", help="terminate the instance when the command finishes"
         )
         p.add_argument("--no-connect", action="store_true", help="don't connect after launching")
-        p.add_argument("-y", "--yes", action="store_true", help="don't ask for confirmation; pick the cheapest type")
+        p.add_argument(
+            "-y", "--yes", action="store_true", help="don't ask: take defaults (cheapest type) and skip confirmation"
+        )
 
     p = sub.add_parser("launch", parents=[aws_options], help="launch an instance and connect to it")
     launch_options(p)
@@ -322,7 +410,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_run)
 
     p = sub.add_parser("connect", parents=[aws_options], help="connect to an instance's tmux session")
-    p.add_argument("instance_id", nargs="?", help="instance ID (default: your only instance, or pick one)")
+    p.add_argument(
+        "instance_id", nargs="?", metavar="INSTANCE_ID", help="instance ID (default: your only instance, or pick one)"
+    )
     p.set_defaults(func=cmd_connect)
 
     p = sub.add_parser("list", parents=[aws_options], help="list your running instances")
@@ -330,7 +420,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_list)
 
     p = sub.add_parser("terminate", parents=[aws_options], help="terminate an instance")
-    p.add_argument("instance_id", nargs="?", help="instance ID (default: your only instance, or pick one)")
+    p.add_argument(
+        "instance_id", nargs="?", metavar="INSTANCE_ID", help="instance ID (default: your only instance, or pick one)"
+    )
     p.add_argument("-y", "--yes", action="store_true", help="don't ask for confirmation")
     p.set_defaults(func=cmd_terminate)
 
@@ -339,7 +431,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("setup", parents=[aws_options], help="set up an account for a recipe (admins)")
     p.add_argument("recipe", metavar="RECIPE", help="recipe to set up")
-    p.add_argument("--instance-profile", help="existing instance profile to use (default: pick from a list)")
+    p.add_argument(
+        "--instance-profile",
+        help="existing instance profile to use (default: the one recorded last time, else pick from a list)",
+    )
     p.add_argument("--reconfigure-network", action="store_true", help="choose the network again")
     p.add_argument(
         "--network",
@@ -370,10 +465,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
+    ui.assume_yes = getattr(args, "yes", False)
     try:
         return args.func(args)
     except UserError as e:
-        print(f"Error: {e}", file=sys.stderr)
+        ui.err_console.print(f"[red]Error:[/red] {escape(str(e))}")
     except (NoCredentialsError, TokenRetrievalError) as e:
         login = f"aws sso login --profile {args.aws_profile}" if args.aws_profile else "aws sso login"
         print(f"Error: {e}\nSign in first: {login}", file=sys.stderr)

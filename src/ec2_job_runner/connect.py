@@ -46,10 +46,12 @@ def check_prerequisites() -> None:
         raise UserError(f"The Session Manager plugin isn't installed or isn't on your PATH. Install it: {PLUGIN_URL}")
 
 
-def connect(instance_id: str, region: str, aws_profile: str | None) -> int:
+def connect(instance_id: str, region: str, aws_profile: str | None, region_flag: str | None = None) -> int:
+    """Open the tmux session. `region_flag` is the --region the user gave, for the reconnect hint."""
+    from . import ui
+
     check_prerequisites()
-    print(f"Connecting to {instance_id}. Detach with Ctrl-b then d; the job keeps running.", flush=True)
+    ui.info(f"\nConnecting to {instance_id}. [bold]Detach with Ctrl-b then d[/bold]; the job keeps running.\n")
     result = subprocess.run(build_start_session_command(instance_id, region, aws_profile))
-    profile_flag = f" --aws-profile {aws_profile}" if aws_profile else ""
-    print(f"\nReconnect with: ec2-job{profile_flag} connect {instance_id}")
+    ui.base_rerun("connect", aws_profile, region_flag).add(instance_id).show("Reconnect with")
     return result.returncode
