@@ -95,6 +95,10 @@ Leave out the recipe to pick one from a list.
    on `role/ec2-job-runner/*` covers every recipe, so it's added once per account. Rerun setup after changing
    the permission set to check again; it remembers which permission sets to check.
 
+To remove a recipe's role, first point the recipe at another instance profile
+(`setup <recipe> --instance-profile <name>`), then delete its `ec2-job-runner-recipe-<recipe>` stack. Launches
+fail if the saved settings name a role that no longer exists.
+
 ## Development
 
 Inside the repo, `uv run` runs the current code with no install:

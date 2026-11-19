@@ -628,16 +628,3 @@ def print_pass_role_statement(role_arn: str, recipe_name: str, permission_sets: 
         + "[/dim]\n"
     )
     print(json.dumps(statement, indent=2))
-
-
-def print_notes(config: RecipeAccountConfig) -> None:
-    if config.stack_name:
-        print(
-            f"\nThe role only has Session Manager access. Delete the {config.stack_name} stack to remove it\n"
-            "(after pointing the recipe at another instance profile)."
-        )
-    else:
-        print(
-            "\nAlso make sure the role can reach the S3 buckets the jobs use (including bucket policies in other\n"
-            "accounts)."
-        )

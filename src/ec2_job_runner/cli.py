@@ -412,7 +412,6 @@ def cmd_setup(args) -> int:
         account=identity.account_label,
     )
     setup.setup_permission_sets(session, recipe.name, config, args.permission_set, account=identity.account_label)
-    setup.print_notes(config)
 
     network_flags: list[str] = []
     if configured:
