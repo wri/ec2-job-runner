@@ -18,6 +18,9 @@ nvidia-smi
 $APT update
 $APT install gdal-bin libgdal-dev build-essential git
 sudo -iu ubuntu bash -c 'curl -LsSf https://astral.sh/uv/install.sh | sh'
+# GDAL's Python bindings for Ubuntu's GDAL 3.8 only include gdal_array (which SOLWEIG uses) if numpy is installed
+# when they're built, and their source package doesn't ask for it, so uv adds it.
+sudo -iu ubuntu bash -c 'mkdir -p ~/.config/uv && printf "[extra-build-dependencies]\ngdal = [\"numpy\"]\n" > ~/.config/uv/uv.toml'
 
 # 3. The code, at the chosen branch or commit.
 sudo -iu ubuntu git clone --quiet "$REPO_URL" "$REPO_DIR"
@@ -49,6 +52,7 @@ cd ~/SOLWEIG-GPU
 gdal="gdal==$(gdal-config --version)"
 ~/.local/bin/uv run --with "$gdal" bench/bench.py --help >/dev/null
 ~/.local/bin/uv run --no-project --with "$gdal" --with-editable . python - <<'PY'
+from osgeo import gdal_array  # noqa: F401  (missing if GDAL's bindings were built without numpy)
 import torch
 print("torch", torch.__version__, "CUDA", torch.version.cuda)
 assert torch.cuda.is_available(), "PyTorch can't use the GPU"
