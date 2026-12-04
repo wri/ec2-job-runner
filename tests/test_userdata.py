@@ -119,3 +119,10 @@ def test_scripts_are_valid_bash(tmp_path):
         path = tmp_path / f"script{i}.sh"
         path.write_text(script)
         subprocess.run(["bash", "-n", str(path)], check=True)
+
+
+@pytest.mark.parametrize("multiplexer", ["screen", "tmux", "none"])
+def test_marks_job_started_after_starting_it(multiplexer):
+    user_data = _render(multiplexer=multiplexer)
+    start = {"screen": "screen -dmS job", "tmux": "tmux new-session -d -s job", "none": "systemd-run --unit=ec2-job "}
+    assert user_data.index(start[multiplexer]) < user_data.index("touch /var/lib/ec2-job-runner/job-started")

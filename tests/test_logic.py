@@ -1,3 +1,4 @@
+import json
 from datetime import UTC, datetime
 
 import pytest
@@ -180,10 +181,17 @@ def test_run_instances_request_on_demand_with_root_volume():
 def test_start_session_command():
     command = build_start_session_command("i-123", "us-east-1", "land", "screen")
     assert command[:5] == ["aws", "ssm", "start-session", "--target", "i-123"]
-    assert '"sudo -iu ubuntu screen -d -R -S job"' in command[command.index("--parameters") + 1]
+    remote = json.loads(command[command.index("--parameters") + 1])["command"][0]
+    # Waits for the job's session before attaching, so it doesn't start a second one.
+    assert remote.startswith("n=0; until [ -e /var/lib/ec2-job-runner/job-started ]")
+    assert remote.endswith("done; exec sudo -iu ubuntu screen -d -R -S job")
     assert command[-2:] == ["--profile", "land"]
     tmux = build_start_session_command("i-123", "us-east-1", None, "tmux")
-    assert '"sudo -iu ubuntu tmux new-session -A -s job"' in tmux[tmux.index("--parameters") + 1]
+    assert json.loads(tmux[tmux.index("--parameters") + 1])["command"][0].endswith(
+        "done; exec sudo -iu ubuntu tmux new-session -A -s job"
+    )
+    none = build_start_session_command("i-123", "us-east-1", None, "none")
+    assert json.loads(none[none.index("--parameters") + 1]) == {"command": ["sudo -iu ubuntu"]}
 
 
 # --- Pricing ---

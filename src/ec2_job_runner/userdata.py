@@ -26,6 +26,8 @@ SESSION_NAME = "job"  # the screen or tmux session
 MULTIPLEXERS = ("screen", "tmux", "none")
 DEFAULT_MULTIPLEXER = "screen"
 STATE_DIR = "/var/lib/ec2-job-runner"
+# Written once the job's screen or tmux session exists; `connect` waits for it, so it doesn't start a second session.
+JOB_STARTED = f"{STATE_DIR}/job-started"
 SETUP_LOG = "/var/log/ec2-job-runner.log"
 JOB_LOG = "/home/ubuntu/ec2-job.log"
 TERMINATE_GRACE_MINUTES = 2
@@ -77,7 +79,7 @@ _ON_FINISH_TERMINATE = r"""  sudo shutdown -h --no-wall +@@GRACE@@ >/dev/null 2>
 
 # How the user data starts the job for each multiplexer.
 _START_JOB = {
-    "screen": r"""command -v screen >/dev/null || apt-get install -y screen
+    "screen": r"""command -v screen >/dev/null || apt-get install -y -o DPkg::Lock::Timeout=600 screen
 cat > /home/ubuntu/.screenrc <<'EOF'
 startup_message off
 defscrollback 10000
@@ -86,7 +88,7 @@ termcapinfo xterm* ti@:te@
 EOF
 chown ubuntu:ubuntu /home/ubuntu/.screenrc
 sudo -u ubuntu -i screen -dmS @@SESSION@@ /home/ubuntu/ec2-job.sh""",
-    "tmux": r"""command -v tmux >/dev/null || apt-get install -y tmux
+    "tmux": r"""command -v tmux >/dev/null || apt-get install -y -o DPkg::Lock::Timeout=600 tmux
 sudo -u ubuntu -i tmux new-session -d -s @@SESSION@@ /home/ubuntu/ec2-job.sh""",
     "none": r"""touch @@JOB_LOG@@
 chown ubuntu:ubuntu @@JOB_LOG@@
@@ -123,6 +125,7 @@ chmod 700 "$STATE/setup.sh"
 
 # Start the job, which runs the setup and then the job command.
 @@START_JOB@@
+touch @@JOB_STARTED@@
 echo "ec2-job-runner: started the job at $(date -u); setup output follows"
 """
 
@@ -199,6 +202,7 @@ def render_user_data(
         .replace("@@STATE_DIR@@", STATE_DIR)
         .replace("@@MAX_SECONDS@@", str(int(max_hours * 3600)))
         .replace("@@START_JOB@@", _START_JOB[multiplexer])
+        .replace("@@JOB_STARTED@@", JOB_STARTED)
         .replace("@@SESSION@@", SESSION_NAME)
         .replace("@@JOB_LOG@@", JOB_LOG)
         .replace("@@JOB_SCRIPT_B64@@", _b64(render_job_script(terminate_when_done)))
