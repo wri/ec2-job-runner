@@ -662,3 +662,20 @@ def test_end_session_stops_child_processes():
     parent.wait(timeout=5)
     time.sleep(0.2)
     assert subprocess.run(["ps", "-p", children[0]], capture_output=True).returncode != 0
+
+
+@pytest.mark.parametrize(
+    "seconds, expected",
+    [
+        (0, "0m"),
+        (59, "0m"),
+        (45 * 60, "45m"),
+        (3600, "1h 00m"),
+        (2 * 3600 + 5 * 60 + 30, "2h 05m"),
+        (36 * 3600, "36h 00m"),
+    ],
+)
+def test_format_duration(seconds, expected):
+    from ec2_job_runner.instances import format_duration
+
+    assert format_duration(seconds) == expected

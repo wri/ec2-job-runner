@@ -348,7 +348,7 @@ def cmd_run(args) -> int:
 
 
 def _instance_title(i) -> str:
-    return f"{i.instance_id}  {i.recipe}  {i.instance_type}  {i.state}  up {i.uptime_hours:.1f}h"
+    return f"{i.instance_id}  {i.recipe}  {i.instance_type}  {i.state}  up {i.uptime}"
 
 
 def _pick_instance(args, ec2, owner: str | None):
@@ -393,7 +393,7 @@ def cmd_list(args) -> int:
             "spot" if i.spot else "on-demand",
             i.state,
             i.zone,
-            f"{i.uptime_hours:.1f}h",
+            i.uptime,
             i.owner,
         )
     ui.console.print(table)

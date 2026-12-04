@@ -156,8 +156,14 @@ class JobInstance:
     multiplexer: str
 
     @property
-    def uptime_hours(self) -> float:
-        return (datetime.now(UTC) - self.launch_time).total_seconds() / 3600
+    def uptime(self) -> str:
+        return format_duration((datetime.now(UTC) - self.launch_time).total_seconds())
+
+
+def format_duration(seconds: float) -> str:
+    """Hours and minutes, e.g. "45m" or "2h 05m"."""
+    hours, minutes = divmod(max(int(seconds // 60), 0), 60)
+    return f"{hours}h {minutes:02d}m" if hours else f"{minutes}m"
 
 
 def _from_description(instance: dict) -> JobInstance:
