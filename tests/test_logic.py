@@ -570,3 +570,74 @@ def test_settings_ignore_unknown_keys():
 
     config = _from_dict(RecipeAccountConfig, {"instance_profile": "p", "permission_sets": ["A"]})
     assert config == RecipeAccountConfig(instance_profile="p")
+
+
+# --- Closing the session when the instance shuts down ---
+
+
+class _FakeEC2:
+    def __init__(self, states):
+        self.states = list(states)
+
+    def describe_instances(self, InstanceIds):
+        state = self.states.pop(0) if len(self.states) > 1 else self.states[0]
+        if isinstance(state, Exception):
+            raise state
+        return {"Reservations": [{"Instances": [{"State": {"Name": state}}]}]}
+
+
+def _sleeper():
+    import subprocess
+    import sys
+
+    return subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+
+
+def test_watch_instance_ends_session_when_instance_shuts_down(monkeypatch):
+    import threading
+
+    from ec2_job_runner import connect as connect_module
+
+    monkeypatch.setattr(connect_module, "WATCH_SECONDS", 0.01)
+    ec2 = _FakeEC2(["running", RuntimeError("expired sign-in"), "running", "shutting-down"])
+    process = _sleeper()
+    state = connect_module.watch_instance(ec2, "i-123", process, threading.Event())
+    assert state == "shutting-down"
+    assert process.wait(timeout=5) != 0
+
+
+def test_watch_instance_stops_when_session_ends(monkeypatch):
+    import threading
+
+    from ec2_job_runner import connect as connect_module
+
+    monkeypatch.setattr(connect_module, "WATCH_SECONDS", 0.01)
+    done = threading.Event()
+    done.set()
+    process = _sleeper()
+    try:
+        assert connect_module.watch_instance(_FakeEC2(["shutting-down"]), "i-123", process, done) is None
+        assert process.poll() is None
+    finally:
+        process.kill()
+
+
+@pytest.mark.skipif(__import__("os").name == "nt", reason="uses ps")
+def test_end_session_stops_child_processes():
+    import subprocess
+    import sys
+    import time
+
+    from ec2_job_runner.connect import end_session
+
+    # Like the AWS CLI running the Session Manager plugin: a parent that waits on a child.
+    parent = subprocess.Popen(
+        [sys.executable, "-c", "import subprocess; subprocess.run(['sleep', '30'])"],
+    )
+    time.sleep(0.5)
+    children = subprocess.run(["pgrep", "-P", str(parent.pid)], capture_output=True, text=True).stdout.split()
+    assert children
+    end_session(parent)
+    parent.wait(timeout=5)
+    time.sleep(0.2)
+    assert subprocess.run(["ps", "-p", children[0]], capture_output=True).returncode != 0

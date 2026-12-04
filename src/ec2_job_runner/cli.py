@@ -329,7 +329,7 @@ def cmd_launch(args, command: str = "", command_source: str = "") -> int:
         connect_rerun.show("Connect with")
         return 0
     wait_until_ready(session, instance_id)
-    return connect(instance_id, session.region_name, args.aws_profile, multiplexer, args.region)
+    return connect(instance_id, session.region_name, args.aws_profile, multiplexer, args.region, ec2=ec2)
 
 
 def cmd_run(args) -> int:
@@ -366,7 +366,9 @@ def cmd_connect(args) -> int:
     session = make_args_session(args)
     ec2 = session.client("ec2")
     instance = _pick_instance(args, ec2, owner_from_identity(get_identity(session)))
-    return connect(instance.instance_id, session.region_name, args.aws_profile, instance.multiplexer, args.region)
+    return connect(
+        instance.instance_id, session.region_name, args.aws_profile, instance.multiplexer, args.region, ec2=ec2
+    )
 
 
 def cmd_list(args) -> int:
