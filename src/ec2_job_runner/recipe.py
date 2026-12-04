@@ -32,6 +32,7 @@ class Recipe:
     default_max_hours: float
     arch: str = "amd64"
     root_volume_gb: int | None = None
+    ami_param: str | None = None  # SSM parameter holding the image ID; None = Ubuntu 24.04 (UBUNTU_AMI_PARAM)
     setup_script: str = ""
     default_command: str = ""
     variables: dict[str, Variable] = field(default_factory=dict)
@@ -65,6 +66,10 @@ def load_recipe(name: str) -> Recipe:
     if not types or not all(types.values()):
         raise UserError(f"Recipe {name}: instance.types needs at least one non-empty group")
 
+    ami_param = instance.get("ami_param")
+    if ami_param is not None and not (isinstance(ami_param, str) and ami_param.startswith("/")):
+        raise UserError(f"Recipe {name}: instance.ami_param must be an SSM parameter path starting with /")
+
     variables = {}
     for var_name, var in data.get("variables", {}).items():
         if not _ENV_KEY_RE.match(var_name):
@@ -87,6 +92,7 @@ def load_recipe(name: str) -> Recipe:
         default_max_hours=float(instance.get("default_max_hours", 36)),
         arch=instance.get("arch", "amd64"),
         root_volume_gb=instance.get("root_volume_gb"),
+        ami_param=ami_param,
         setup_script=setup_script,
         default_command=data.get("run", {}).get("default_command", "").strip(),
         variables=variables,

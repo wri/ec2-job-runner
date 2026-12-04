@@ -6,7 +6,7 @@ from botocore.exceptions import ClientError
 from ec2_job_runner.aws import Identity, UserError, owner_from_identity, validate_owner
 from ec2_job_runner.cli import build_parser, command_to_script, launch_in_zones, parse_args
 from ec2_job_runner.connect import build_start_session_command
-from ec2_job_runner.instances import build_run_instances_request, make_tags
+from ec2_job_runner.instances import build_run_instances_request, latest_ami, make_tags
 from ec2_job_runner.pricing import LaunchOption, build_options, parse_on_demand_price, zone_order
 from ec2_job_runner.recipe import list_recipes, load_recipe
 from ec2_job_runner.setup import (
@@ -87,6 +87,33 @@ def test_carbon_budget_recipe():
 def test_unknown_recipe():
     with pytest.raises(UserError):
         load_recipe("../etc/passwd")
+
+
+def _recipe_from_toml(monkeypatch, tmp_path, instance_toml: str):
+    (tmp_path / "custom.toml").write_text(f'[instance]\n{instance_toml}\n[instance.types]\nsmall = ["t3.micro"]\n')
+    monkeypatch.setattr("ec2_job_runner.recipe.resources.files", lambda package: tmp_path)
+    return load_recipe("custom")
+
+
+def test_recipe_ami_param(monkeypatch, tmp_path):
+    param = "/aws/service/deeplearning/ami/x86_64/base-oss-nvidia-driver-gpu-ubuntu-24.04/latest/ami-id"
+    assert _recipe_from_toml(monkeypatch, tmp_path, f'ami_param = "{param}"').ami_param == param
+    assert _recipe_from_toml(monkeypatch, tmp_path, "").ami_param is None
+    with pytest.raises(UserError, match="ami_param"):
+        _recipe_from_toml(monkeypatch, tmp_path, 'ami_param = "ami-0123456789abcdef0"')
+
+
+def test_latest_ami_uses_recipe_param_else_ubuntu():
+    class FakeSsm:
+        def get_parameter(self, Name):
+            self.name = Name
+            return {"Parameter": {"Value": "ami-123"}}
+
+    ssm = FakeSsm()
+    assert latest_ami(ssm, "arm64") == "ami-123"
+    assert ssm.name == "/aws/service/canonical/ubuntu/server/24.04/stable/current/arm64/hvm/ebs-gp3/ami-id"
+    latest_ami(ssm, "amd64", "/custom/ami-id")
+    assert ssm.name == "/custom/ami-id"
 
 
 # --- Launch request ---

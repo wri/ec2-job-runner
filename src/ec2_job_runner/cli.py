@@ -26,7 +26,7 @@ from .instances import (
     build_run_instances_request,
     find_job_instances,
     get_job_instance,
-    latest_ubuntu_ami,
+    latest_ami,
     make_tags,
     run_instance,
     wait_until_ready,
@@ -307,7 +307,7 @@ def cmd_launch(args, command: str = "", command_source: str = "") -> int:
         terminate_when_done=args.terminate_when_done,
         multiplexer=multiplexer,
     )
-    ami_id = latest_ubuntu_ami(ssm, recipe.arch)
+    ami_id = latest_ami(ssm, recipe.arch, recipe.ami_param)
 
     def request_for(zone: str) -> dict:
         return build_run_instances_request(

@@ -176,6 +176,9 @@ A recipe is a TOML file in [src/ec2_job_runner/recipes](src/ec2_job_runner/recip
 [hello-world.toml](src/ec2_job_runner/recipes/hello-world.toml) is the template to copy;
 [carbon-budget.toml](src/ec2_job_runner/recipes/carbon-budget.toml) shows the rest:
 
+- `[instance] ami_param`: the SSM parameter that holds the machine image ID, e.g. an AWS Deep Learning AMI's
+  `/aws/service/deeplearning/ami/...`. Default: the latest Ubuntu 24.04 for `arch`. The image must log in as
+  `ubuntu` and use `/dev/sda1` as its root device, like Ubuntu's own images.
 - `[variables.NAME]`: settings the setup script or command reads from the environment, with a `label` and a
   `default` (no default means launch asks). Users change them with `--env NAME=VALUE`.
 - `[setup] script_file`: a setup script next to the TOML file, run as root at first boot with the job's environment.

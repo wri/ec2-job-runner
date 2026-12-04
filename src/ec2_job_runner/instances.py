@@ -34,8 +34,10 @@ def make_tags(
     ]
 
 
-def latest_ubuntu_ami(ssm, arch: str) -> str:
-    return ssm.get_parameter(Name=UBUNTU_AMI_PARAM.format(arch=arch))["Parameter"]["Value"]
+def latest_ami(ssm, arch: str, ami_param: str | None = None) -> str:
+    """Image ID from the recipe's SSM parameter, or the latest Ubuntu 24.04 for the architecture."""
+    name = ami_param or UBUNTU_AMI_PARAM.format(arch=arch)
+    return ssm.get_parameter(Name=name)["Parameter"]["Value"]
 
 
 def build_run_instances_request(
