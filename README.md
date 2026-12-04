@@ -81,10 +81,11 @@ updates (they can break the driver), installs GDAL and uv, clones the repo at th
 PyTorch can use and compile for the GPU. `solweig-bench` runs the repo's `bench/bench.py` with the arguments you give
 it and uploads each results JSON to `s3://wri-cities-tcm/benchmarks/solweig-gpu/results/`.
 
-A quick test (a 400 × 400 px crop of the sample data, 4 hours; the recipe's default command):
+A quick test (a 400 × 400 px crop of the sample data, 4 hours; the recipe's default command). The instance
+terminates when the command finishes (add `--keep-running` to keep it):
 
 ```
-ec2-job run solweig-gpu --spot --type g4dn.xlarge --terminate-when-done
+ec2-job run solweig-gpu --spot --type g4dn.xlarge
 ```
 
 ## Commands
@@ -99,8 +100,9 @@ ec2-job run solweig-gpu --spot --type g4dn.xlarge --terminate-when-done
 | `ec2-job recipes` | List the built-in recipes |
 | `ec2-job setup RECIPE` | Set up an account for a recipe (admins) |
 
-Useful options for `launch` and `run`: `--spot` / `--on-demand`, `--type`, `--max-hours`, `--terminate-when-done`,
-`--env KEY=VALUE`, `--multiplexer`, `--owner`, `--project`, `--no-connect`, `--yes`. Run `ec2-job <command> --help` for all of them.
+Useful options for `launch` and `run`: `--spot` / `--on-demand`, `--type`, `--max-hours`,
+`--terminate-when-done` / `--keep-running` (the recipe sets the default), `--env KEY=VALUE`, `--multiplexer`,
+`--owner`, `--project`, `--no-connect`, `--yes`. Run `ec2-job <command> --help` for all of them.
 
 ### Options, defaults and prompts
 
@@ -197,4 +199,7 @@ A recipe is a TOML file in [src/ec2_job_runner/recipes](src/ec2_job_runner/recip
 - `[variables.NAME]`: settings the setup script or command reads from the environment, with a `label` and a
   `default` (no default means launch asks). Users change them with `--env NAME=VALUE`.
 - `[setup] script_file`: a setup script next to the TOML file, run as root at first boot with the job's environment.
+- `[run] default_command`: what `ec2-job run` runs when no command is given after `--`.
+- `[run] terminate_when_done = true`: terminate the instance when the command finishes unless the user adds
+  `--keep-running` (default `false`: keep it unless they add `--terminate-when-done`).
 - `[[role.statements]]`: IAM statements for the role setup creates.

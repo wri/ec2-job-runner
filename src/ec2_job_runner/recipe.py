@@ -35,6 +35,7 @@ class Recipe:
     ami_param: str | None = None  # SSM parameter holding the image ID; None = Ubuntu 24.04 (UBUNTU_AMI_PARAM)
     setup_script: str = ""
     default_command: str = ""
+    terminate_when_done: bool = False  # default for --terminate-when-done / --keep-running
     variables: dict[str, Variable] = field(default_factory=dict)
     role_statements: list[dict] = field(default_factory=list)  # IAM statements for the role setup creates
 
@@ -84,6 +85,10 @@ def load_recipe(name: str) -> Recipe:
         if not {"Effect", "Action", "Resource"} <= statement.keys():
             raise UserError(f"Recipe {name}: each role statement needs Effect, Action and Resource")
 
+    terminate_when_done = data.get("run", {}).get("terminate_when_done", False)
+    if not isinstance(terminate_when_done, bool):
+        raise UserError(f"Recipe {name}: [run] terminate_when_done must be true or false")
+
     return Recipe(
         name=data.get("name", name),
         description=data.get("description", ""),
@@ -95,6 +100,7 @@ def load_recipe(name: str) -> Recipe:
         ami_param=ami_param,
         setup_script=setup_script,
         default_command=data.get("run", {}).get("default_command", "").strip(),
+        terminate_when_done=terminate_when_done,
         variables=variables,
         role_statements=statements,
     )

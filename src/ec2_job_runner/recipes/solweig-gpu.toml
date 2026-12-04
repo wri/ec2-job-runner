@@ -1,9 +1,9 @@
 # SOLWEIG-GPU, https://github.com/wri/SOLWEIG-GPU, on an NVIDIA GPU instance.
 #
 # `solweig-bench` runs the repo's benchmark (bench/bench.py) and uploads its results JSON to S3. The default command is
-# a quick test on a 400 x 400 px crop of the sample data, 4 hours:
+# a quick test on a 400 x 400 px crop of the sample data, 4 hours, and the instance terminates when it finishes:
 #
-#   ec2-job run solweig-gpu --spot --type g4dn.xlarge --terminate-when-done
+#   ec2-job run solweig-gpu --spot --type g4dn.xlarge
 #
 # Or `ec2-job launch solweig-gpu`, then `solweig-bench --help` on the instance.
 
@@ -34,6 +34,8 @@ default_command = """
 solweig-bench --download --crop 400 --tile-size 400 --overlap 0 \
   --start "2020-08-13 12:00:00" --end "2020-08-13 15:00:00" --label "ec2-job-runner smoke test"
 """
+# The results are in S3 by the time the command finishes, so don't leave a GPU running. --keep-running to keep it.
+terminate_when_done = true
 
 # Permissions for the role `ec2-job setup solweig-gpu` creates (on top of Session Manager): upload benchmark results.
 # The bucket is in the cities account, like the role.

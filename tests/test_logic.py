@@ -94,6 +94,7 @@ def test_solweig_gpu_recipe():
     assert "SOLWEIG_REF" in recipe.setup_script and "/usr/local/bin/solweig-bench" in recipe.setup_script
     assert recipe.default_command.startswith("solweig-bench ")
     assert recipe.role_statements[0]["Action"] == ["s3:PutObject"]
+    assert recipe.terminate_when_done is True
 
 
 def test_unknown_recipe():
@@ -113,6 +114,26 @@ def test_recipe_ami_param(monkeypatch, tmp_path):
     assert _recipe_from_toml(monkeypatch, tmp_path, "").ami_param is None
     with pytest.raises(UserError, match="ami_param"):
         _recipe_from_toml(monkeypatch, tmp_path, 'ami_param = "ami-0123456789abcdef0"')
+
+
+def test_recipe_terminate_when_done(monkeypatch, tmp_path):
+    assert load_recipe("hello-world").terminate_when_done is False
+    assert _recipe_from_toml(monkeypatch, tmp_path, "[run]\nterminate_when_done = true").terminate_when_done is True
+    with pytest.raises(UserError, match="terminate_when_done"):
+        _recipe_from_toml(monkeypatch, tmp_path, '[run]\nterminate_when_done = "yes"')
+
+
+@pytest.mark.parametrize(
+    "flags, expected",
+    [([], None), (["--terminate-when-done"], True), (["--keep-running"], False)],
+)
+def test_terminate_flags(flags, expected):
+    assert parse_args(["run", "hello-world", *flags]).terminate_when_done is expected
+
+
+def test_terminate_flags_conflict():
+    with pytest.raises(SystemExit):
+        parse_args(["run", "hello-world", "--terminate-when-done", "--keep-running"])
 
 
 def test_latest_ami_uses_recipe_param_else_ubuntu():
