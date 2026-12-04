@@ -72,6 +72,21 @@ Or `ec2-job launch carbon-budget`, then run `run-model` yourself. Everything on 
 instance terminates, so make sure outputs are uploaded (no `-nu`) before it does. Instances terminate after
 `--max-hours` (36 by default).
 
+## Running SOLWEIG-GPU
+
+The `solweig-gpu` recipe runs [wri/SOLWEIG-GPU](https://github.com/wri/SOLWEIG-GPU) on an NVIDIA GPU instance, from
+AWS's Deep Learning Base AMI (Ubuntu 24.04 with the NVIDIA driver). At first boot the instance turns off automatic
+updates (they can break the driver), installs GDAL and uv, clones the repo at the chosen branch or commit (default
+`main`; change with `--env SOLWEIG_REF=<branch or commit>`), builds the Python environment, and fails setup unless
+PyTorch can use and compile for the GPU. `solweig-bench` runs the repo's `bench/bench.py` with the arguments you give
+it and uploads each results JSON to `s3://wri-cities-tcm/benchmarks/solweig-gpu/results/`.
+
+A quick test (a 400 × 400 px crop of the sample data, 4 hours; the recipe's default command):
+
+```
+ec2-job run solweig-gpu --spot --type g4dn.xlarge --terminate-when-done
+```
+
 ## Commands
 
 | Command | What it does |

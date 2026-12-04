@@ -84,6 +84,17 @@ def test_carbon_budget_recipe():
     assert recipe.role_statements and not recipe.default_command
 
 
+def test_solweig_gpu_recipe():
+    recipe = load_recipe("solweig-gpu")
+    assert recipe.project_tag == "solweig-gpu"
+    assert recipe.ami_param.startswith("/aws/service/deeplearning/ami/x86_64/")
+    assert all(t.startswith(("g4dn.", "g5.", "g6.")) for t in recipe.all_instance_types)  # NVIDIA GPU types
+    assert recipe.variables["SOLWEIG_REF"].default == "main"
+    assert "SOLWEIG_REF" in recipe.setup_script and "/usr/local/bin/solweig-bench" in recipe.setup_script
+    assert recipe.default_command.startswith("solweig-bench ")
+    assert recipe.role_statements[0]["Action"] == ["s3:PutObject"]
+
+
 def test_unknown_recipe():
     with pytest.raises(UserError):
         load_recipe("../etc/passwd")
