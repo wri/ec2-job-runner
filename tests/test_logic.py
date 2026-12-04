@@ -140,6 +140,9 @@ def test_run_instances_request_spot():
     assert request["NetworkInterfaces"][0]["AssociatePublicIpAddress"] is True
     assert request["IamInstanceProfile"] == {"Name": "my-recipe"}
     assert "BlockDeviceMappings" not in request
+    tagged = {spec["ResourceType"] for spec in request["TagSpecifications"]}
+    assert tagged == {"instance", "volume", "network-interface", "spot-instances-request"}
+    assert all(spec["Tags"] == [{"Key": "a", "Value": "b"}] for spec in request["TagSpecifications"])
 
 
 def test_run_instances_request_on_demand_with_root_volume():
@@ -156,6 +159,11 @@ def test_run_instances_request_on_demand_with_root_volume():
     )
     assert "InstanceMarketOptions" not in request
     assert request["BlockDeviceMappings"][0]["Ebs"]["VolumeSize"] == 50
+    assert {spec["ResourceType"] for spec in request["TagSpecifications"]} == {
+        "instance",
+        "volume",
+        "network-interface",
+    }
 
 
 def test_start_session_command():

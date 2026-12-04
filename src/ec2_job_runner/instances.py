@@ -71,9 +71,11 @@ def build_run_instances_request(
         # IMDSv2 only. Hop limit 2 lets Docker containers on the instance reach the instance profile credentials.
         "MetadataOptions": {"HttpTokens": "required", "HttpPutResponseHopLimit": 2, "HttpEndpoint": "enabled"},
         "InstanceInitiatedShutdownBehavior": "terminate",
+        # Tag everything the launch creates, so costs (including the public IPv4 address) show up by owner and project.
         "TagSpecifications": [
             {"ResourceType": "instance", "Tags": tags},
             {"ResourceType": "volume", "Tags": tags},
+            {"ResourceType": "network-interface", "Tags": tags},
         ],
     }
     if spot:
@@ -81,6 +83,7 @@ def build_run_instances_request(
             "MarketType": "spot",
             "SpotOptions": {"SpotInstanceType": "one-time", "InstanceInterruptionBehavior": "terminate"},
         }
+        request["TagSpecifications"].append({"ResourceType": "spot-instances-request", "Tags": tags})
     if root_volume_gb:
         request["BlockDeviceMappings"] = [
             {"DeviceName": "/dev/sda1", "Ebs": {"VolumeSize": root_volume_gb, "VolumeType": "gp3"}}
