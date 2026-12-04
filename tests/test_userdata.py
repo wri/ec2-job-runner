@@ -57,6 +57,31 @@ def test_setup_script_sees_job_env():
     )
 
 
+def _setup_script(user_data: str) -> str:
+    return user_data.split("<<'SETUP_EOF'\n", 1)[1].split("\nSETUP_EOF\n", 1)[0]
+
+
+def test_setup_files_written_before_the_job_starts():
+    for multiplexer in ("screen", "tmux", "none"):
+        user_data = _render(multiplexer=multiplexer)
+        start = user_data.index("/home/ubuntu/ec2-job.sh", user_data.index("# Start the job"))
+        assert user_data.index('> "$STATE/recipe-setup.sh"') < start
+        assert user_data.index('cat > "$STATE/setup.sh"') < start
+
+
+def test_job_runs_setup_in_its_own_session_before_the_command():
+    job_script = render_job_script(terminate_when_done=False)
+    assert 'setsid --wait sudo bash "$STATE/setup.sh"' in job_script
+    assert job_script.index("setup.sh") < job_script.index("ec2-job-command.sh")
+
+
+def test_setup_script_logs_and_marks_result():
+    setup = _setup_script(_render())
+    assert "tee -a /var/log/ec2-job-runner.log" in setup
+    assert 'touch "$STATE/ready"' in setup and 'touch "$STATE/failed"' in setup
+    assert "\n  ( setup )\n" in setup  # not in an if condition, where set -e would be ignored
+
+
 def test_no_command_means_interactive():
     _, command, _, _ = _decoded_blobs(_render(command=""))
     assert command == ""
@@ -90,7 +115,7 @@ def test_scripts_are_valid_bash(tmp_path):
     user_data = _render(terminate_when_done=True) + _render(multiplexer="tmux") + _render(multiplexer="none")
     for name in list_recipes():
         user_data += _render(setup_script=load_recipe(name).setup_script)
-    for i, script in enumerate([user_data, *_decoded_blobs(user_data)]):
+    for i, script in enumerate([user_data, _setup_script(user_data), *_decoded_blobs(user_data)]):
         path = tmp_path / f"script{i}.sh"
         path.write_text(script)
         subprocess.run(["bash", "-n", str(path)], check=True)

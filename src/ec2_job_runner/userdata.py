@@ -3,11 +3,12 @@
 What it does, in order:
 1. Starts a systemd timer that powers the instance off after the maximum runtime. Instances are launched with
    shutdown behaviour "terminate", so powering off terminates them.
-2. Writes the job files for the `ubuntu` user and starts the job straight away, in a screen or tmux session (or
-   in the background with --multiplexer none), so someone who connects early sees setup progress.
-3. Runs the shared setup (AWS CLI) and then the recipe's setup script (with the job's environment variables), and
-   marks setup as ready or failed.
-   The job waits for that marker, then runs the job command (if any) and, in screen or tmux, leaves a shell open.
+2. Writes the job files for the `ubuntu` user and the setup scripts, then starts the job straight away, in a screen
+   or tmux session (or in the background with --multiplexer none).
+3. The job first runs the setup as root: the shared setup (AWS CLI), then the recipe's setup script (with the job's
+   environment variables). Its output shows in the job's terminal, so someone who connects early sees it as it
+   happens, and goes to the setup log too. Setup marks itself as ready or failed.
+   If it's ready, the job runs the job command (if any) and, in screen or tmux, leaves a shell open.
 
 Everything user-supplied (commands, environment values, setup scripts) is base64-encoded into the script,
 so it never needs shell quoting.
@@ -35,11 +36,16 @@ _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 # (--multiplexer none). It only opens a shell at the end when it has a terminal.
 _JOB_SCRIPT = r"""#!/bin/bash
 STATE=@@STATE_DIR@@
-echo "ec2-job-runner: waiting for instance setup to finish (log: @@SETUP_LOG@@)..."
-until [ -f "$STATE/ready" ] || [ -f "$STATE/failed" ]; do sleep 5; done
-if [ -f "$STATE/failed" ]; then
-  echo "Instance setup FAILED. Last lines of @@SETUP_LOG@@:"
-  sudo tail -n 40 @@SETUP_LOG@@
+if [ ! -f "$STATE/ready" ] && [ ! -f "$STATE/failed" ]; then
+  echo "ec2-job-runner: setting up the instance (output also saved to @@SETUP_LOG@@)"
+  echo "----------------------------------------------------------------"
+  # setsid gives setup its own session, away from this terminal, so Ctrl-C or a dropped connection can't stop it
+  # halfway. Its output still shows here.
+  setsid --wait sudo bash "$STATE/setup.sh"
+  echo "----------------------------------------------------------------"
+fi
+if [ ! -f "$STATE/ready" ]; then
+  echo "Instance setup FAILED. See the output above, or @@SETUP_LOG@@."
   [ -t 0 ] && exec bash -l
   exit 1
 fi
@@ -108,11 +114,21 @@ chown ubuntu:ubuntu /home/ubuntu/ec2-job.sh /home/ubuntu/ec2-job-command.sh /hom
 chmod 700 /home/ubuntu/ec2-job.sh /home/ubuntu/ec2-job-command.sh
 chmod 600 /home/ubuntu/ec2-job.env
 
-# Start the job now so connecting early shows setup progress.
-@@START_JOB@@
-
-# Recipe setup script.
+# Setup scripts, which the job runs first (as root) so its terminal shows their output.
 echo '@@RECIPE_SETUP_B64@@' | base64 -d > "$STATE/recipe-setup.sh"
+cat > "$STATE/setup.sh" <<'SETUP_EOF'
+@@SETUP_SCRIPT@@
+SETUP_EOF
+chmod 700 "$STATE/setup.sh"
+
+# Start the job, which runs the setup and then the job command.
+@@START_JOB@@
+echo "ec2-job-runner: started the job at $(date -u); setup output follows"
+"""
+
+# Run by the job script, as root, with its own session (setsid). Output goes to the job's terminal and the setup log.
+_SETUP_SCRIPT = r"""#!/bin/bash
+STATE=@@STATE_DIR@@
 
 setup() {
   set -euxo pipefail
@@ -126,14 +142,18 @@ setup() {
   bash -euxo pipefail "$STATE/recipe-setup.sh"
 }
 
-if ( setup ); then
-  touch "$STATE/ready"
-  echo "ec2-job-runner: setup finished at $(date -u)"
-else
-  touch "$STATE/failed"
-  echo "ec2-job-runner: setup FAILED at $(date -u)"
-fi
-"""
+{
+  echo "ec2-job-runner: setup started at $(date -u)"
+  # Not `if ( setup )`: bash ignores set -e inside an if condition, so a failing step wouldn't stop setup.
+  ( setup )
+  if [ $? -eq 0 ]; then
+    touch "$STATE/ready"
+    echo "ec2-job-runner: setup finished at $(date -u)"
+  else
+    touch "$STATE/failed"
+    echo "ec2-job-runner: setup FAILED at $(date -u)"
+  fi
+} 2>&1 | tee -a @@SETUP_LOG@@"""
 
 
 def _b64(text: str) -> str:
@@ -173,7 +193,8 @@ def render_user_data(
         raise ValueError("max_hours must be positive")
     command_file = f"#!/bin/bash\n{command.strip()}\n" if command.strip() else ""
     user_data = (
-        _USER_DATA.replace("@@RECIPE@@", recipe_name)
+        _USER_DATA.replace("@@SETUP_SCRIPT@@", _SETUP_SCRIPT)  # first: it has placeholders of its own
+        .replace("@@RECIPE@@", recipe_name)
         .replace("@@SETUP_LOG@@", SETUP_LOG)
         .replace("@@STATE_DIR@@", STATE_DIR)
         .replace("@@MAX_SECONDS@@", str(int(max_hours * 3600)))
