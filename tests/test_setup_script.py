@@ -28,14 +28,19 @@ STUBS = {
     '--version) echo "uv 0.11.6" ;;\n'
     "*--help*|*--check-gpu*|sync*) d=$HOME/.cache/uv/environments-v2/bench/lib/python3.12/site-packages\n"
     '  mkdir -p "$d/torch-2.15.0.dist-info" "$d/numpy-2.5.5.dist-info" ;;\n'
-    '*report.py*) site=${@: -1}; mkdir -p "$site/runs"\n'
+    '*report.py*) site=${@: -1}; mkdir -p "$site/runs"; echo index > "$site/index.html"\n'
     '  for f in "${@: -2:1}"/results/*.json; do echo page > "$site/runs/$(basename "$f" .json).html"; done ;;\n'
     '*bench.py*) sleep 0.1; mkdir -p bench_runs/results; echo "{}" > bench_runs/results/20261204T000000Z_test.json\n'
     '  exit "${BENCH_STATUS:-0}" ;;\n'
     "esac",
     # S3: no package cache; code/latest holds $LATEST; every commit's code is there unless $MISSING; uploads work.
+    # The report's results/ holds an older run plus the results in ~/bench_runs; a recursive upload logs its files.
     "aws": 'echo "aws $*" >> "$CALLS"\n'
     '[ "$2" = ls ] && exit 1\n'
+    'if [ "$2" = sync ]; then mkdir -p "$5"; case "$4" in */results/) echo "{}" > "$5/20261101T000000Z_old.json"\n'
+    '  cp "$HOME"/bench_runs/results/*.json "$5/" ;; esac; exit 0; fi\n'
+    'case "$*" in *--recursive*)\n'
+    '  (cd "${@: -2:1}" && find . -type f | sort | sed "s|^|uploaded |") >> "$CALLS" ;; esac\n'
     "src=${@: -2:1}; dest=${@: -1}\n"
     'case "$src" in\n'
     '*/code/latest) echo "$LATEST" ;;\n'
@@ -193,13 +198,21 @@ def test_solweig_bench_runs_locked_and_uploads_results_and_page(instance, bench_
     calls = open(calls_file).read().splitlines()
     home = instance.home
     assert f"uv run --locked --with gdal==3.8.4 {home}/bench/bench.py --download --crop 400" in calls
-    # The results JSON and its page go next to each other, so the page's relative links work.
-    results = "s3://wri-cities-tcm/benchmarks/solweig-gpu/results/"
+    # The results JSON goes to results/; then the whole report is rebuilt from every run's results (an older run's
+    # too) and uploaded: index.html and a page per run in runs/.
+    report = "s3://wri-cities-tcm/benchmarks/solweig-gpu/"
     uploads = [c.split()[-2:] for c in calls if c.startswith("aws s3 cp")]
     assert [(src.rsplit("/", 1)[-1], dest) for src, dest in uploads] == [
-        ("20261204T000000Z_test.json", results),
-        ("20261204T000000Z_test.html", results),
+        ("20261204T000000Z_test.json", report + "results/"),
+        ("", report),
     ]
-    assert any("text/html" in c for c in calls if c.endswith(results) and ".html" in c)
-    url = "https://wri-cities-tcm.s3.amazonaws.com/benchmarks/solweig-gpu/results/20261204T000000Z_test.html"
-    assert f"Run page: {url}" in out
+    assert any("text/html" in c and "--recursive" in c for c in calls)
+    assert [c for c in calls if c.startswith("uploaded ")] == [
+        "uploaded ./index.html",
+        "uploaded ./runs/20261101T000000Z_old.html",
+        "uploaded ./runs/20261204T000000Z_test.html",
+    ]
+    assert "uv run --locked --quiet " in "\n".join(calls)
+    url = "https://wri-cities-tcm.s3.amazonaws.com/benchmarks/solweig-gpu/"
+    assert f"Run page: {url}runs/20261204T000000Z_test.html" in out
+    assert f"All runs: {url}index.html" in out

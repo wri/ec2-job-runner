@@ -103,7 +103,12 @@ def test_solweig_gpu_recipe():
     assert "PIPELINE_COMMIT" in recipe.setup_script and "/usr/local/bin/solweig-bench" in recipe.setup_script
     assert "SOLWEIG-GPU.git" not in recipe.setup_script  # uv fetches the model at the commit the lock pins
     assert recipe.default_command.startswith("solweig-bench ")
-    assert recipe.role_statements[0]["Action"] == ["s3:PutObject"]
+    # The public report: read, write and delete under it, and list it.
+    report, listing = recipe.role_statements
+    assert report["Action"] == ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"]
+    assert report["Resource"] == ["arn:aws:s3:::wri-cities-tcm/benchmarks/solweig-gpu/*"]
+    assert listing["Action"] == ["s3:ListBucket"] and listing["Resource"] == ["arn:aws:s3:::wri-cities-tcm"]
+    assert listing["Condition"] == {"StringLike": {"s3:prefix": ["benchmarks/solweig-gpu/*"]}}
     assert recipe.terminate_when_done is True
 
 

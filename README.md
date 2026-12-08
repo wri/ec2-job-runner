@@ -101,9 +101,11 @@ commit, installs GDAL and uv, builds the locked environment (`uv run --locked`; 
 commit itself, so there's no checkout), and fails setup unless, in that environment, PyTorch can use and compile for the GPU (`bench.py --check-gpu`). Setup
 fails with a clear message if that commit wasn't uploaded. `solweig-bench` runs `bench.py` in the same environment
 with the arguments you give it, prints the commits it runs (`PROVENANCE` lines: the cities-heat-pipeline commit, the
-lock's SHA-256 and the SOLWEIG-GPU commit from the lock), and uploads each results JSON, and that run's page, to
-`s3://wri-cities-tcm/benchmarks/solweig-gpu/results/`. It prints the page's public link. The index of all runs is
-rebuilt from cities-heat-pipeline (`bench/publish_report.sh`).
+lock's SHA-256 and the SOLWEIG-GPU commit from the lock), and uploads each results JSON to
+`s3://wri-cities-tcm/benchmarks/solweig-gpu/results/`. It then rebuilds the public report of all runs there
+(`index.html` and a page per run in `runs/`), as `bench/publish_report.sh` in cities-heat-pipeline does, and prints
+the links. The role can read, write and delete under `benchmarks/solweig-gpu/` (everything there is public). If two
+runs finish at the same moment, the report may miss one until the next run.
 
 A quick test (a 400 × 400 px crop of the sample data, 4 hours; the recipe's default command). The instance
 terminates when the command finishes (add `--keep-running` to keep it):

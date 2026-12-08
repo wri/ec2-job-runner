@@ -160,15 +160,16 @@ as_ubuntu mkdir -p /home/ubuntu/.config/uv
 printf '[extra-build-dependencies]\ngdal = ["numpy"]\n' | install_file uv /home/ubuntu/.config/uv/uv.toml 644 ubuntu
 step uv
 
-# 6. solweig-bench: runs bench.py, then uploads the results JSON it wrote and the run's page.
+# 6. solweig-bench: runs bench.py, uploads the results JSON it wrote, and rebuilds the public report with it.
 install_file scripts /usr/local/bin/solweig-bench 755 <<'EOF'
 #!/bin/bash
 # Runs the SOLWEIG-GPU benchmark of wri/cities-heat-pipeline (~/bench/bench.py, as committed at ~/bench/COMMIT; see
-# bench/README.md there for the options) with exactly the packages in its lock, then uploads each results JSON it
-# writes to S3, with that run's page next to it.
+# bench/README.md there for the options) with exactly the packages in its lock, uploads each results JSON it writes
+# to S3, then rebuilds the report of all runs there (index.html and every run's page), as bench/publish_report.sh in
+# cities-heat-pipeline does.
 set -uo pipefail
-S3=s3://wri-cities-tcm/benchmarks/solweig-gpu/results
-URL=https://wri-cities-tcm.s3.amazonaws.com/benchmarks/solweig-gpu/results
+S3=s3://wri-cities-tcm/benchmarks/solweig-gpu
+URL=https://wri-cities-tcm.s3.amazonaws.com/benchmarks/solweig-gpu
 code=$HOME/bench
 uv=$HOME/.local/bin/uv
 gdal="gdal==$(gdal-config --version)"  # GDAL's bindings must match the system library, so they're not in the lock
@@ -184,24 +185,30 @@ mkdir -p "$HOME/bench_runs" && cd "$HOME" || exit 1
 started=$(mktemp)
 "$uv" run --locked --with "$gdal" "$code/bench.py" "$@"
 status=$?
+uploaded=()
 while read -r f; do
-  name=$(basename "$f" .json)
-  aws s3 cp --no-progress --content-type application/json "$f" "$S3/" ||
-    { echo "Upload failed; the results are still in $HOME/$f"; continue; }
-  # Only this run's page, from a folder with only its JSON. Its links (../results/<name>.json, ../index.html) work
-  # from results/ too. The index of all runs is rebuilt from the Mac (bench/publish_report.sh), so parallel runs
-  # can't overwrite each other's.
-  page=$(mktemp -d)
-  mkdir -p "$page/src/results" && cp "$f" "$page/src/results/"
-  if "$uv" run --locked --quiet "$code/report.py" "$page/src" "$page/site" >/dev/null &&
-    aws s3 cp --no-progress --content-type 'text/html; charset=utf-8' "$page/site/runs/$name.html" "$S3/"; then
-    echo "Run page: $URL/${name// /%20}.html"
+  if aws s3 cp --no-progress --content-type application/json "$f" "$S3/results/"; then
+    uploaded+=("$(basename "$f" .json)")
   else
-    echo "Couldn't build or upload the run page (the results JSON is uploaded)"
+    echo "Upload failed; the results are still in $HOME/$f"
   fi
-  rm -rf "$page"
 done < <(find bench_runs/results -name '*.json' -newer "$started" 2>/dev/null)
 rm -f "$started"
+if [ ${#uploaded[@]} -gt 0 ]; then
+  # The whole report, from every run's results and the findings notes. Runs that finish at the same time may each
+  # miss the other's; the next run (or bench/publish_report.sh) puts it right.
+  report=$(mktemp -d)
+  if aws s3 sync --only-show-errors "$S3/results/" "$report/src/results/" --exclude '*' --include '*.json' &&
+    aws s3 sync --only-show-errors "$S3/findings/" "$report/src/findings/" --exclude '*' --include '*.md' &&
+    "$uv" run --locked --quiet "$code/report.py" "$report/src" "$report/site" >/dev/null &&
+    aws s3 cp --only-show-errors --recursive --content-type 'text/html; charset=utf-8' "$report/site/" "$S3/"; then
+    for name in "${uploaded[@]}"; do echo "Run page: $URL/runs/${name// /%20}.html"; done
+    echo "All runs: $URL/index.html"
+  else
+    echo "Couldn't rebuild the report (the results JSON is uploaded): run bench/publish_report.sh in cities-heat-pipeline"
+  fi
+  rm -rf "$report"
+fi
 exit "$status"
 EOF
 step scripts
