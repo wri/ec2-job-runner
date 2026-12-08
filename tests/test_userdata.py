@@ -1,4 +1,6 @@
 import base64
+import gzip
+import os
 import re
 import shutil
 import subprocess
@@ -9,7 +11,8 @@ from ec2_job_runner.userdata import render_env_file, render_job_script, render_u
 
 
 def _decoded_blobs(user_data: str) -> list[str]:
-    return [base64.b64decode(b).decode() for b in re.findall(r"echo '([A-Za-z0-9+/=]*)' \| base64 -d", user_data)]
+    blobs = re.findall(r"echo '([A-Za-z0-9+/=]*)' \| base64 -d \| gunzip", user_data)
+    return [gzip.decompress(base64.b64decode(b)).decode() for b in blobs]
 
 
 def _render(**overrides):
@@ -105,7 +108,7 @@ def test_rejects_bad_env_key():
 
 def test_rejects_oversized_user_data():
     with pytest.raises(ValueError):
-        _render(command="x" * 20000)
+        _render(command=base64.b64encode(os.urandom(15000)).decode())  # doesn't compress much
 
 
 @pytest.mark.skipif(not shutil.which("bash"), reason="needs bash")

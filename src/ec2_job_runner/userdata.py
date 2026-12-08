@@ -10,13 +10,14 @@ What it does, in order:
    happens, and goes to the setup log too. Setup marks itself as ready or failed.
    If it's ready, the job runs the job command (if any) and, in screen or tmux, leaves a shell open.
 
-Everything user-supplied (commands, environment values, setup scripts) is base64-encoded into the script,
-so it never needs shell quoting.
+Everything user-supplied (commands, environment values, setup scripts) is gzipped and base64-encoded into
+the script, so it never needs shell quoting and fits EC2's 16 KB limit.
 """
 
 from __future__ import annotations
 
 import base64
+import gzip
 import re
 import shlex
 
@@ -108,16 +109,16 @@ mkdir -p "$STATE"
 systemd-run --unit=ec2-job-max-runtime --on-active=@@MAX_SECONDS@@s /bin/systemctl poweroff
 
 # Job files for the ubuntu user.
-echo '@@JOB_SCRIPT_B64@@' | base64 -d > /home/ubuntu/ec2-job.sh
-echo '@@COMMAND_B64@@' | base64 -d > /home/ubuntu/ec2-job-command.sh
-echo '@@ENV_B64@@' | base64 -d > /home/ubuntu/ec2-job.env
+echo '@@JOB_SCRIPT_B64@@' | base64 -d | gunzip > /home/ubuntu/ec2-job.sh
+echo '@@COMMAND_B64@@' | base64 -d | gunzip > /home/ubuntu/ec2-job-command.sh
+echo '@@ENV_B64@@' | base64 -d | gunzip > /home/ubuntu/ec2-job.env
 echo '[ -f ~/ec2-job.env ] && . ~/ec2-job.env' >> /home/ubuntu/.bashrc
 chown ubuntu:ubuntu /home/ubuntu/ec2-job.sh /home/ubuntu/ec2-job-command.sh /home/ubuntu/ec2-job.env
 chmod 700 /home/ubuntu/ec2-job.sh /home/ubuntu/ec2-job-command.sh
 chmod 600 /home/ubuntu/ec2-job.env
 
 # Setup scripts, which the job runs first (as root) so its terminal shows their output.
-echo '@@RECIPE_SETUP_B64@@' | base64 -d > "$STATE/recipe-setup.sh"
+echo '@@RECIPE_SETUP_B64@@' | base64 -d | gunzip > "$STATE/recipe-setup.sh"
 cat > "$STATE/setup.sh" <<'SETUP_EOF'
 @@SETUP_SCRIPT@@
 SETUP_EOF
@@ -160,7 +161,8 @@ setup() {
 
 
 def _b64(text: str) -> str:
-    return base64.b64encode(text.encode()).decode()
+    """Gzipped (mtime 0, so the same text gives the same user data), then base64."""
+    return base64.b64encode(gzip.compress(text.encode(), mtime=0)).decode()
 
 
 def render_env_file(env: dict[str, str]) -> str:
