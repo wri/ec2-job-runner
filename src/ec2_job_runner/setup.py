@@ -287,9 +287,11 @@ def recipe_stack_name(recipe_name: str) -> str:
     return f"ec2-job-runner-recipe-{recipe_name}"
 
 
-def instance_profile_template(recipe_name: str, statements: list[dict] = ()) -> dict:
+def instance_profile_template(recipe_name: str, statements: list[dict] = (), bucket: dict | None = None) -> dict:
     """CloudFormation template: a role and instance profile for one recipe, with what Session Manager needs plus the
-    recipe's own statements (its [role] section), if any.
+    recipe's own statements (its [role] section), if any. With `bucket` ({"name", "expire_days", "tags",
+    "list_prefixes", "write_prefixes"}), also a private bucket for the recipe (its [bucket] section) that the role can
+    read, write (only under write_prefixes, if any) and list under list_prefixes.
 
     Both use the path /ec2-job-runner/, so one iam:PassRole statement on role/ec2-job-runner/* covers every recipe."""
     name = role_name(recipe_name)
@@ -326,11 +328,81 @@ def instance_profile_template(recipe_name: str, statements: list[dict] = ()) -> 
             "RoleArn": {"Value": {"Fn::GetAtt": ["Role", "Arn"]}},
         },
     }
+    statements = list(statements)
+    if bucket:
+        template["Resources"]["Bucket"] = recipe_bucket_resource(bucket)
+        template["Outputs"]["BucketName"] = {"Value": {"Ref": "Bucket"}}
+        if bucket.get("write_prefixes"):
+            statements += [
+                {
+                    "Sid": "ReadRecipeBucket",
+                    "Effect": "Allow",
+                    "Action": "s3:GetObject",
+                    "Resource": {"Fn::Sub": "${Bucket.Arn}/*"},
+                },
+                {
+                    "Sid": "WriteRecipeBucket",
+                    "Effect": "Allow",
+                    "Action": "s3:PutObject",
+                    "Resource": [{"Fn::Sub": f"${{Bucket.Arn}}/{p}*"} for p in bucket["write_prefixes"]],
+                },
+            ]
+        else:
+            statements.append(
+                {
+                    "Sid": "RecipeBucket",
+                    "Effect": "Allow",
+                    "Action": ["s3:GetObject", "s3:PutObject"],
+                    "Resource": {"Fn::Sub": "${Bucket.Arn}/*"},
+                }
+            )
+        if bucket.get("list_prefixes"):
+            statements.append(
+                {
+                    "Sid": "ListRecipeBucket",
+                    "Effect": "Allow",
+                    "Action": "s3:ListBucket",
+                    "Resource": {"Fn::GetAtt": ["Bucket", "Arn"]},
+                    "Condition": {"StringLike": {"s3:prefix": [f"{p}*" for p in bucket["list_prefixes"]]}},
+                }
+            )
     if statements:
         template["Resources"]["Role"]["Properties"]["Policies"] = [
-            {"PolicyName": recipe_name, "PolicyDocument": {"Version": "2012-10-17", "Statement": list(statements)}}
+            {"PolicyName": recipe_name, "PolicyDocument": {"Version": "2012-10-17", "Statement": statements}}
         ]
     return template
+
+
+def recipe_bucket_resource(bucket: dict) -> dict:
+    """A private, encrypted bucket. Incomplete multipart uploads (which S3 bills for) go after a day, and objects
+    after `expire_days` days without being rewritten, if set. To delete the stack, empty the bucket first."""
+    rules = [
+        {
+            "Id": "AbortIncompleteUploads",
+            "Status": "Enabled",
+            "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": 1},
+        }
+    ]
+    if bucket.get("expire_days"):
+        rules.append({"Id": "ExpireObjects", "Status": "Enabled", "ExpirationInDays": bucket["expire_days"]})
+    return {
+        "Type": "AWS::S3::Bucket",
+        "Properties": {
+            "BucketName": bucket["name"],
+            "PublicAccessBlockConfiguration": {
+                "BlockPublicAcls": True,
+                "BlockPublicPolicy": True,
+                "IgnorePublicAcls": True,
+                "RestrictPublicBuckets": True,
+            },
+            "BucketEncryption": {
+                "ServerSideEncryptionConfiguration": [{"ServerSideEncryptionByDefault": {"SSEAlgorithm": "AES256"}}]
+            },
+            "OwnershipControls": {"Rules": [{"ObjectOwnership": "BucketOwnerEnforced"}]},
+            "LifecycleConfiguration": {"Rules": rules},
+            "Tags": list(bucket["tags"]),
+        },
+    }
 
 
 def _stack_failure(cfn, stack_name: str) -> str:
@@ -375,15 +447,19 @@ def deploy_stack(cfn, stack_name: str, template: dict, tags: list[dict], capabil
     return {o["OutputKey"]: o["OutputValue"] for o in stack.get("Outputs", [])}
 
 
-def create_instance_profile(session, recipe_name: str, tags: list[dict], statements: list[dict] = ()) -> str:
-    """Create or update the recipe's role stack; returns the instance profile name."""
+def create_instance_profile(
+    session, recipe_name: str, tags: list[dict], statements: list[dict] = (), bucket: dict | None = None
+) -> str:
+    """Create or update the recipe's role stack (and bucket, if any); returns the instance profile name."""
     outputs = deploy_stack(
         session.client("cloudformation"),
         recipe_stack_name(recipe_name),
-        instance_profile_template(recipe_name, statements),
+        instance_profile_template(recipe_name, statements, bucket),
         tags,
         ["CAPABILITY_NAMED_IAM"],
     )
+    if bucket:
+        ui.note("Bucket", outputs["BucketName"], "private, for the recipe's instances")
     return outputs["InstanceProfileName"]
 
 
@@ -497,6 +573,7 @@ def setup_recipe(
     ignore_saved: bool = False,
     account: str = "",
     role_statements: list[dict] = (),
+    bucket: dict | None = None,
 ) -> RecipeAccountConfig:
     ui.heading(f"{recipe_name} settings")
     ssm = session.client("ssm")
@@ -511,13 +588,15 @@ def setup_recipe(
     stack_name = None
     if create:
         stack_name = recipe_stack_name(recipe_name)
-        name = create_instance_profile(session, recipe_name, tags, role_statements)
+        name = create_instance_profile(session, recipe_name, tags, role_statements, bucket)
         access = (
             "Session Manager and the recipe's [role] permissions" if role_statements else "Session Manager access only"
         )
         ui.note("Instance profile", name, f"in stack {stack_name}; {access}")
         chosen = describe_instance_profile(iam, name)
     else:
+        if bucket:
+            ui.warn(f"The recipe's bucket, {bucket['name']}, is only created with --create-instance-profile.")
         chosen = choose_instance_profile(iam, instance_profile, recorded, recipe_param(recipe_name))
         if current and current.stack_name and chosen["InstanceProfileName"] == current.instance_profile:
             stack_name = current.stack_name

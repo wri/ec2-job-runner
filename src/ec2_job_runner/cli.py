@@ -19,7 +19,7 @@ from rich.table import Table
 
 from . import __version__, ui
 from .aws import UserError, get_identity, make_session, owner_from_identity, validate_owner
-from .config import load_network, load_recipe_config, recipe_param
+from .config import load_network, load_recipe_config, recipe_bucket_name, recipe_param
 from .connect import connect
 from .instances import (
     NoCapacity,
@@ -260,6 +260,9 @@ def cmd_launch(args, command: str = "", command_source: str = "") -> int:
 
     max_hours = ui.resolve_value("Max runtime", args.max_hours, recipe.default_max_hours, flag="--max-hours", fmt=hours)
     env = resolve_env(recipe, args.env)
+    if recipe.bucket:
+        env["EC2_JOB_RUNNER_BUCKET"] = recipe_bucket_name(recipe.name, identity.account, session.region_name)
+        ui.note("Bucket", env["EC2_JOB_RUNNER_BUCKET"], "the recipe's own, in EC2_JOB_RUNNER_BUCKET")
     terminate_when_done = False
     if command:
         ui.note("Command", _first_line(command), command_source)
@@ -434,6 +437,19 @@ def setup_rerun(
     return rerun
 
 
+def recipe_bucket(recipe: Recipe, account: str, region: str, owner: str) -> dict | None:
+    """What setup needs to create the recipe's bucket, tagged with its project rather than ec2-job-runner's."""
+    if not recipe.bucket:
+        return None
+    return {
+        "name": recipe_bucket_name(recipe.name, account, region),
+        "expire_days": recipe.bucket.expire_days,
+        "list_prefixes": list(recipe.bucket.list_prefixes),
+        "write_prefixes": list(recipe.bucket.write_prefixes),
+        "tags": [{"Key": "wri:owner", "Value": owner}, {"Key": "wri:project", "Value": recipe.project_tag}],
+    }
+
+
 def cmd_setup(args) -> int:
     from . import setup
 
@@ -467,6 +483,7 @@ def cmd_setup(args) -> int:
         ignore_saved=args.reconfigure,
         account=identity.account_label,
         role_statements=recipe.role_statements,
+        bucket=recipe_bucket(recipe, identity.account, session.region_name, owner),
     )
     checked = setup.check_access(session.client("iam"), recipe.name, config.role_arn, args.permission_set)
     bucket_profiles = setup.check_buckets(session, config.role_arn, recipe.role_statements, args.bucket_profile)

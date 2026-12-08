@@ -24,6 +24,20 @@ class Variable:
 
 
 @dataclass(frozen=True)
+class RecipeBucket:
+    """A private S3 bucket `ec2-job setup` creates in the recipe's stack, which its role can read and write.
+    Instances get its name in EC2_JOB_RUNNER_BUCKET."""
+
+    expire_days: int | None = None  # delete objects this many days after they were last written
+    # Prefixes the role may list (s3:ListBucket), e.g. ("package-cache/",). Listing also turns "access denied" for a
+    # missing object into "not found".
+    list_prefixes: tuple[str, ...] = ()
+    # Prefixes the role may write to (s3:PutObject). The role can read the whole bucket either way; empty = write
+    # anywhere in it.
+    write_prefixes: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class Recipe:
     name: str
     description: str
@@ -38,6 +52,7 @@ class Recipe:
     terminate_when_done: bool = False  # default for --terminate-when-done / --keep-running
     variables: dict[str, Variable] = field(default_factory=dict)
     role_statements: list[dict] = field(default_factory=list)  # IAM statements for the role setup creates
+    bucket: RecipeBucket | None = None  # a private bucket of the recipe's own (its [bucket] section)
 
     @property
     def all_instance_types(self) -> list[str]:
@@ -89,6 +104,19 @@ def load_recipe(name: str) -> Recipe:
     if not isinstance(terminate_when_done, bool):
         raise UserError(f"Recipe {name}: [run] terminate_when_done must be true or false")
 
+    bucket = None
+    if "bucket" in data:
+        expire_days = data["bucket"].get("expire_days")
+        if expire_days is not None and not (type(expire_days) is int and expire_days > 0):
+            raise UserError(f"Recipe {name}: [bucket] expire_days must be a whole number of days")
+        prefixes = {}
+        for key in ("list_prefixes", "write_prefixes"):
+            value = data["bucket"].get(key, [])
+            if not (isinstance(value, list) and all(isinstance(p, str) and p.endswith("/") for p in value)):
+                raise UserError(f'Recipe {name}: [bucket] {key} must be a list of prefixes ending in "/"')
+            prefixes[key] = tuple(value)
+        bucket = RecipeBucket(expire_days=expire_days, **prefixes)
+
     return Recipe(
         name=data.get("name", name),
         description=data.get("description", ""),
@@ -103,4 +131,5 @@ def load_recipe(name: str) -> Recipe:
         terminate_when_done=terminate_when_done,
         variables=variables,
         role_statements=statements,
+        bucket=bucket,
     )

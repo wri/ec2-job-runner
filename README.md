@@ -139,7 +139,8 @@ Leave out the recipe to pick one from a list.
    `/ec2-job-runner/`), or pick an existing instance profile. A created role has `AmazonSSMManagedInstanceCore`
    (all hello-world needs) plus the statements in the recipe's `[role]` section (for carbon-budget, S3 access). An
    existing one needs the same; setup checks it with IAM's policy simulator and warns about anything missing. Use
-   `--create-instance-profile` or `--instance-profile <name>` to skip the question.
+   `--create-instance-profile` or `--instance-profile <name>` to skip the question. If the recipe has a `[bucket]`
+   section, the stack also has the recipe's own bucket, which the role can read and write (see Recipes).
 3. Saves both to SSM parameters under `/ec2-job-runner/`, which users read. Later runs reuse what's saved; add
    `--reconfigure` to ignore it, choose again and replace it (or `--reconfigure-network` for just the network).
 4. **Checks users' access:** asks which SSO permission sets to check (from those assigned to the account; or
@@ -203,3 +204,12 @@ A recipe is a TOML file in [src/ec2_job_runner/recipes](src/ec2_job_runner/recip
 - `[run] terminate_when_done = true`: terminate the instance when the command finishes unless the user adds
   `--keep-running` (default `false`: keep it unless they add `--terminate-when-done`).
 - `[[role.statements]]`: IAM statements for the role setup creates.
+- `[bucket]`: give the recipe its own S3 bucket, `ec2-job-runner-<recipe>-<account>-<region>`, created with the role
+  (so only with `--create-instance-profile`). It blocks public access, is encrypted, is tagged with `wri:owner` and the
+  recipe's `wri:project`, and deletes unfinished uploads after a day. The role can read anything in it, and jobs see
+  its name in `EC2_JOB_RUNNER_BUCKET`. Empty the bucket before deleting the stack, or CloudFormation can't delete it.
+  - `expire_days = N` deletes objects N days after they were last written.
+  - `list_prefixes = ["a/", ...]` lets the role list those prefixes (and so get "not found" rather than "access
+    denied" for missing objects there).
+  - `write_prefixes = ["a/", ...]` lets the role write only under those prefixes, so jobs can't change what's
+    elsewhere (code that people upload, say). Without it, the role can write anywhere in the bucket.
