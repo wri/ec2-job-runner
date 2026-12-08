@@ -199,6 +199,11 @@ A recipe is a TOML file in [src/ec2_job_runner/recipes](src/ec2_job_runner/recip
   `ubuntu` and use `/dev/sda1` as its root device, like Ubuntu's own images.
 - `[variables.NAME]`: settings the setup script or command reads from the environment, with a `label` and a
   `default` (no default means launch asks). Users change them with `--env NAME=VALUE`.
+  - `latest = { file = "code/latest", field = "commit" }` (needs `[bucket]`): when the value is `latest`, launch reads
+    that file from the recipe's bucket, shows what it names and asks to confirm (with `--yes` or no terminal, it only
+    shows it). The job then gets the value itself, so an upload after launch can't change what runs. The file is
+    JSON, whose `field` (default `value`) is the value and whose other fields describe it (for a commit: its author,
+    date and subject), or a single value as text. Users need to be able to read it (`s3:GetObject`).
 - `[setup] script_file`: a setup script next to the TOML file, run as root at first boot with the job's environment.
 - `[run] default_command`: what `ec2-job run` runs when no command is given after `--`.
 - `[run] terminate_when_done = true`: terminate the instance when the command finishes unless the user adds

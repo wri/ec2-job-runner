@@ -7,6 +7,7 @@ setup end by printing the same command with every choice as a flag, so it can be
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shlex
 import sys
@@ -32,7 +33,7 @@ from .instances import (
     wait_until_ready,
 )
 from .pricing import LaunchOption, build_options, offered_zones, safe_on_demand_prices, spot_prices, zone_order
-from .recipe import Recipe, list_recipes, load_recipe
+from .recipe import Latest, Recipe, list_recipes, load_recipe
 from .userdata import DEFAULT_MULTIPLEXER, MULTIPLEXERS, TERMINATE_GRACE_MINUTES, render_user_data
 
 PRICING_CHOICES = [
@@ -86,6 +87,48 @@ def resolve_env(recipe: Recipe, pairs: list[str]) -> dict[str, str]:
     if extra:
         ui.note("Environment", ", ".join(extra), "--env")
     return env
+
+
+def parse_latest(text: str, latest: Latest, url: str) -> dict[str, str]:
+    """A "latest" file's contents as {field: value, ...}, the variable's own field first. JSON, or one line of text."""
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        words = text.split()
+        if len(words) != 1:
+            raise UserError(f"{url} isn't JSON or a single value") from None
+        return {latest.field: words[0]}
+    if not (isinstance(data, dict) and isinstance(data.get(latest.field), str) and data[latest.field].strip()):
+        raise UserError(f"{url} has no {latest.field!r}")
+    value = data[latest.field].strip()
+    return {latest.field: value, **{k: str(v) for k, v in data.items() if k != latest.field}}
+
+
+def resolve_latest(recipe: Recipe, env: dict[str, str], s3, bucket: str) -> None:
+    """For each variable set to "latest" that says where to look that up, read the file from the recipe's bucket,
+    show what it names, and (when it can ask) ask to confirm. The job gets the value itself, not "latest", so an
+    upload after this can't change what runs."""
+    for name, variable in recipe.variables.items():
+        if variable.latest is None or env.get(name) != "latest":
+            continue
+        url = f"s3://{bucket}/{variable.latest.file}"
+        try:
+            text = s3.get_object(Bucket=bucket, Key=variable.latest.file)["Body"].read().decode()
+        except ClientError as e:
+            code = e.response.get("Error", {}).get("Code", "error")
+            raise UserError(
+                f"{name}=latest, but {url} can't be read ({code}): has anything been uploaded yet? "
+                f"Or pass --env {name}=<value>."
+            ) from e
+        details = parse_latest(text, variable.latest, url)
+        value = details[variable.latest.field]
+        ui.note(name, value, f"latest, from {url}")
+        for key, detail in details.items():
+            if key != variable.latest.field:
+                ui.info(f"    {escape(key)}: {escape(detail)}")
+        if ui.can_ask() and not ui.confirm(f"Use this {variable.label}?", default=True):
+            raise UserError(f"Not launched. Pass the one you want with --env {name}=<value>.")
+        env[name] = value
 
 
 def _first_line(script: str) -> str:
@@ -263,6 +306,7 @@ def cmd_launch(args, command: str = "", command_source: str = "") -> int:
     if recipe.bucket:
         env["EC2_JOB_RUNNER_BUCKET"] = recipe_bucket_name(recipe.name, identity.account, session.region_name)
         ui.note("Bucket", env["EC2_JOB_RUNNER_BUCKET"], "the recipe's own, in EC2_JOB_RUNNER_BUCKET")
+        resolve_latest(recipe, env, session.client("s3"), env["EC2_JOB_RUNNER_BUCKET"])
     terminate_when_done = False
     if command:
         ui.note("Command", _first_line(command), command_source)
