@@ -8,7 +8,9 @@ What it does, in order:
 3. The job first runs the setup as root: the shared setup (AWS CLI), then the recipe's setup script (with the job's
    environment variables). Its output shows in the job's terminal, so someone who connects early sees it as it
    happens, and goes to the setup log too. Setup marks itself as ready or failed.
-   If it's ready, the job runs the job command (if any) and, in screen or tmux, leaves a shell open.
+   If it's ready, the job runs the job command (if any) and, in screen or tmux, leaves a shell open. With
+   terminate_when_done, the instance terminates a few minutes after the command finishes, or after setup fails (so a
+   failed setup doesn't run until the maximum runtime).
 
 Everything user-supplied (commands, environment values, setup scripts) is gzipped and base64-encoded into
 the script, so it never needs shell quoting and fits EC2's 16 KB limit.
@@ -49,6 +51,7 @@ if [ ! -f "$STATE/ready" ] && [ ! -f "$STATE/failed" ]; then
 fi
 if [ ! -f "$STATE/ready" ]; then
   echo "Instance setup FAILED. See the output above, or @@SETUP_LOG@@."
+@@ON_FINISH@@
   [ -t 0 ] && exec bash -l
   exit 1
 fi
