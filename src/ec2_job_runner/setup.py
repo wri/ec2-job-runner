@@ -520,7 +520,8 @@ def _denied(results: list[dict]) -> list[str]:
 
 def check_role(iam, role: dict, statements: list[dict] = ()) -> list[str]:
     """Warnings about the role (best effort): no Session Manager policy, or missing what the recipe's statements
-    allow (by IAM's policy simulator, so only the role's own policies count, not bucket policies)."""
+    allow (by IAM's policy simulator, so only the role's own policies count, not bucket policies). Statements with a
+    Condition aren't checked: the simulator would deny them for lack of the request's context (an s3:prefix, say)."""
     warnings = []
     attached = iam.list_attached_role_policies(RoleName=role["RoleName"])["AttachedPolicies"]
     if not any(p["PolicyArn"] == SSM_CORE_POLICY for p in attached):
@@ -530,7 +531,7 @@ def check_role(iam, role: dict, statements: list[dict] = ()) -> list[str]:
         )
     denied = []
     for statement in statements:
-        if statement["Effect"] != "Allow":
+        if statement["Effect"] != "Allow" or statement.get("Condition"):
             continue
         try:
             results = iam.simulate_principal_policy(

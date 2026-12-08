@@ -634,6 +634,9 @@ def test_check_role_reports_missing_recipe_permissions():
     assert "s3:GetObject on arn:aws:s3:::b/*" in warning
     [warning] = check_role(FakeRoleIam(set(), ssm_core=False), role, [])
     assert "AmazonSSMManagedInstanceCore" in warning
+    # A statement with a condition isn't checked: the simulator lacks the request's context.
+    listing = {"Effect": "Allow", "Action": ["s3:ListBucket"], "Resource": ["arn:aws:s3:::b"], "Condition": {"x": {}}}
+    assert check_role(FakeRoleIam({("s3:ListBucket", "arn:aws:s3:::b")}), role, [listing]) == []
 
 
 class FakeOwnerSession:
