@@ -144,8 +144,10 @@ def test_setup_script_fresh_then_unchanged_then_new_commit(instance):
     assert re.findall(r"^SETUP-CHANGED .*$", instance.setup(COMMIT_2), re.M) == [
         f"SETUP-CHANGED code: downloading cities-heat-pipeline 2222222 from s3://bucket/code/{COMMIT_2}/"
     ]
-    # latest: the commit in code/latest.
+    # latest: the commit in code/latest, as just bench-upload writes it (JSON) or as just the commit.
     assert f"cities-heat-pipeline {COMMIT_LATEST}" in instance.setup("latest")
+    instance.env["LATEST"] = f'{{"commit": "{COMMIT_1}", "author": "Jane Doe", "subject": "Fix it"}}'
+    assert f"cities-heat-pipeline {COMMIT_1}" in instance.setup("latest")
 
 
 @pytest.mark.skipif(not shutil.which("bash"), reason="needs bash")

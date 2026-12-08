@@ -27,10 +27,12 @@ ami_param = "/aws/service/deeplearning/ami/x86_64/base-oss-nvidia-driver-gpu-ubu
 small = ["g4dn.xlarge", "g5.xlarge", "g6.xlarge"]
 
 # The cities-heat-pipeline commit whose benchmark runs (full, as `just bench-upload` prints it), or "latest": the
-# last one uploaded (code/latest). The results record the commit either way.
+# last one uploaded. Launch then shows that commit (from code/latest: its author, date and subject), asks to confirm,
+# and gives the instance the commit itself. The results record the commit either way.
 [variables.PIPELINE_COMMIT]
 label = "cities-heat-pipeline commit (uploaded with just bench-upload), or latest"
 default = "latest"
+latest = { file = "code/latest", field = "commit" }
 
 [setup]
 script_file = "solweig-gpu-setup.sh"
@@ -54,7 +56,9 @@ Resource = ["arn:aws:s3:::wri-cities-tcm/benchmarks/solweig-gpu/results/*"]
 # A private bucket for the benchmark code (code/<commit>/, from `just bench-upload`) and the Python package cache (see
 # solweig-gpu-setup.sh), which setup creates with the role. Objects not rewritten for 90 days go: a cache, so the next
 # instance saves a fresh one without old packages in it; code, so re-upload a commit to benchmark it again.
-# The role can list package-cache/ (so the cache's "is there one?" check works) and measurements/ (logs from timed runs).
+# The role can read it all, but write only the package cache and measurements/ (logs from timed runs), so a job can't
+# change the code other instances run. It can list both (so the cache's "is there one?" check works).
 [bucket]
 expire_days = 90
 list_prefixes = ["package-cache/", "measurements/"]
+write_prefixes = ["package-cache/", "measurements/"]

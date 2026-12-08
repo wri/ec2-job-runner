@@ -45,14 +45,21 @@ nvidia-smi
 step driver
 
 # 2. The benchmark code, as committed: s3://$EC2_JOB_RUNNER_BUCKET/code/<commit>/{bench.py,report.py} and their locks.
-# PIPELINE_COMMIT=latest takes the commit in code/latest, the last one uploaded.
+# Launch normally passes the commit itself (it looks "latest" up and asks to confirm it). PIPELINE_COMMIT=latest
+# here still takes the commit in code/latest (JSON with "commit", or just the commit), the last one uploaded.
 [ -n "${EC2_JOB_RUNNER_BUCKET:-}" ] ||
   fail "no recipe bucket (EC2_JOB_RUNNER_BUCKET), so no benchmark code: an admin reruns ec2-job setup solweig-gpu"
 code_url=s3://$EC2_JOB_RUNNER_BUCKET/code
 commit=${PIPELINE_COMMIT:-latest}
 if [ "$commit" = latest ]; then
-  commit=$(aws s3 cp --only-show-errors "$code_url/latest" -) ||
+  latest=$(aws s3 cp --only-show-errors "$code_url/latest" -) ||
     fail "can't read $code_url/latest: upload the benchmark first (just bench-upload, in cities-heat-pipeline)"
+  commit=$(python3 -c 'import json, sys
+text = sys.argv[1]
+try:
+    print(json.loads(text)["commit"])
+except Exception:
+    print(text.strip())' "$latest")
 fi
 [[ $commit =~ ^[0-9a-f]{40}$ ]] || fail "PIPELINE_COMMIT must be a full 40-character commit or latest, not '$commit'"
 have=$(cat "$CODE_DIR/COMMIT" 2>/dev/null || true)

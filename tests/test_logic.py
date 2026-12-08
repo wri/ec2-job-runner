@@ -109,7 +109,9 @@ def test_solweig_gpu_recipe():
 
 def test_solweig_gpu_setup_steps():
     recipe = load_recipe("solweig-gpu")
-    assert recipe.bucket == RecipeBucket(expire_days=90, list_prefixes=("package-cache/", "measurements/"))
+    prefixes = ("package-cache/", "measurements/")
+    assert recipe.bucket == RecipeBucket(expire_days=90, list_prefixes=prefixes, write_prefixes=prefixes)
+    assert recipe.variables["PIPELINE_COMMIT"].latest == Latest(file="code/latest", field="commit")
     assert all("package-cache" not in str(s["Resource"]) for s in recipe.role_statements)  # the recipe's bucket
     script = recipe.setup_script
     # The code comes first (the cache is keyed on its lock). The cache restores in the background from then on, and

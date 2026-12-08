@@ -82,7 +82,8 @@ every other package, PyTorch included.
 
 First upload the benchmark as committed, from cities-heat-pipeline (default: its `HEAD`; it refuses uncommitted
 changes). It goes to `code/<commit>/` in the recipe's private bucket (`ec2-job-runner-solweig-gpu-<account>-<region>`,
-which `ec2-job setup` creates), and `code/latest` then names that commit. It prints the command to run:
+which `ec2-job setup` creates), and `code/latest` then names that commit, with its author, date and subject. It
+prints the command to run:
 
 ```
 export AWS_PROFILE=<your profile>
@@ -90,10 +91,14 @@ aws sso login
 just bench-upload            # or: just bench-upload <commit>
 ```
 
-At first boot the instance turns off automatic updates (they can break the driver), downloads the benchmark at the
-commit in `PIPELINE_COMMIT` (a full commit; default `latest`, the last one uploaded), installs GDAL and uv, builds the
-locked environment (`uv run --locked`; uv fetches SOLWEIG-GPU at the pinned commit itself, so there's no checkout),
-and fails setup unless, in that environment, PyTorch can use and compile for the GPU (`bench.py --check-gpu`). Setup
+`PIPELINE_COMMIT` picks the commit to run: a full commit, or `latest` (the default), the last one uploaded. With
+`latest`, launch shows that commit's author, date and subject and asks you to confirm it (with `--yes` it only shows
+them), then gives the instance the commit itself. Instances can read the bucket but write only `package-cache/` and
+`measurements/`, so a job can't change the code that others run.
+
+At first boot the instance turns off automatic updates (they can break the driver), downloads the benchmark at that
+commit, installs GDAL and uv, builds the locked environment (`uv run --locked`; uv fetches SOLWEIG-GPU at the pinned
+commit itself, so there's no checkout), and fails setup unless, in that environment, PyTorch can use and compile for the GPU (`bench.py --check-gpu`). Setup
 fails with a clear message if that commit wasn't uploaded. `solweig-bench` runs `bench.py` in the same environment
 with the arguments you give it, prints the commits it runs (`PROVENANCE` lines: the cities-heat-pipeline commit, the
 lock's SHA-256 and the SOLWEIG-GPU commit from the lock), and uploads each results JSON, and that run's page, to
@@ -104,7 +109,7 @@ A quick test (a 400 × 400 px crop of the sample data, 4 hours; the recipe's def
 terminates when the command finishes (add `--keep-running` to keep it):
 
 ```
-ec2-job run solweig-gpu --spot --type g4dn.xlarge --env PIPELINE_COMMIT=<full commit>
+ec2-job run solweig-gpu --spot --type g4dn.xlarge    # or: --env PIPELINE_COMMIT=<full commit>
 ```
 
 Setup takes about 5 minutes the first time a lock is used, mostly downloading the Python environment (about 5.7 GB:
