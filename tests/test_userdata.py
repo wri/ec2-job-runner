@@ -148,3 +148,68 @@ def test_marks_job_started_after_starting_it(multiplexer):
     user_data = _render(multiplexer=multiplexer)
     start = {"screen": "screen -dmS job", "tmux": "tmux new-session -d -s job", "none": "systemd-run --unit=ec2-job "}
     assert user_data.index(start[multiplexer]) < user_data.index("touch /var/lib/ec2-job-runner/job-started")
+
+
+def _package_cache_script() -> str:
+    from ec2_job_runner.recipe import load_recipe
+
+    setup = load_recipe("solweig-gpu").setup_script
+    marker = "install_file scripts /usr/local/bin/solweig-package-cache 755 <<'EOF'\n"
+    return setup.split(marker, 1)[1].split("\nEOF\n", 1)[0]
+
+
+@pytest.mark.skipif(not (shutil.which("bash") and shutil.which("tar")), reason="needs bash and tar")
+def test_package_cache_restores_saves_and_never_fails(tmp_path):
+    """solweig-package-cache with a fake `aws` that keeps "S3" in a folder (or fails: everything with FAIL set,
+    downloads and uploads with FAIL_CP)."""
+    script = tmp_path / "solweig-package-cache"
+    script.write_text(_package_cache_script())
+    bin_dir, s3, home = tmp_path / "bin", tmp_path / "s3", tmp_path / "home"
+    for d in (bin_dir, s3, home):
+        d.mkdir()
+    (bin_dir / "aws").write_text(
+        '#!/bin/bash\n[ -n "${FAIL:-}" ] && exit 1\n[ "$2" = ls ] && { [ -e "$S3/${3##*/}" ]; exit; }\n'
+        '[ -n "${FAIL_CP:-}" ] && exit 1\nshift 2; [ "$1" = --no-progress ] && shift\n'
+        'if [ "$2" = - ]; then cat "$S3/${1##*/}"; else cp "$1" "$S3/${2##*/}"; fi\n'
+    )
+    (bin_dir / "du").write_text('#!/bin/bash\n[ -e "${@: -1}" ] && printf "%s\\t%s\\n" "$DU_MB" "${@: -1}"\n')  # MB
+    for stub in ("aws", "du"):
+        (bin_dir / stub).chmod(0o755)
+
+    def run(action, **env):
+        env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(home), "S3": str(s3), "DU_MB": "5700", **env}
+        args = ["bash", str(script), action, "s3://bucket/package-cache"]
+        result = subprocess.run(args, env=env, capture_output=True, text=True)
+        assert result.returncode == 0, result.stderr
+        return result.stdout
+
+    cache = home / ".cache" / "uv"
+    # Nothing in S3 yet: restore leaves no cache, so uv starts empty.
+    assert "none yet" in run("restore")
+    assert not cache.exists() and not (home / ".cache" / "uv.part").exists()
+    # uv fills the cache with 5.7 GB (says the fake du), and save uploads it.
+    (cache / "archive-v0").mkdir(parents=True)
+    (cache / "archive-v0" / "torch.so").write_text("x")
+    assert "saved 5700 MB" in run("save")
+    [tarball] = s3.iterdir()
+    assert tarball.name.startswith("uv-cache-") and tarball.name.endswith(".tar.gz")
+    # A new instance restores it, then has nothing new to save.
+    shutil.rmtree(home / ".cache")
+    assert "restored 5700 MB" in run("restore")
+    assert (cache / "archive-v0" / "torch.so").read_text() == "x"
+    assert "up to date" in run("save", DU_MB="6000")
+    # It saves again once uv has added 500 MB or more (a new PyTorch, say).
+    assert "saved 6200 MB" in run("save", DU_MB="6200")
+    # S3 failing doesn't fail setup, and restore doesn't touch a cache that already exists.
+    assert "couldn't save" in run("save", DU_MB="6200", FAIL="1")
+    shutil.rmtree(home / ".cache")
+    assert "none yet" in run("restore", FAIL="1")
+    assert "none restored" in run("restore", FAIL_CP="1")  # it's there, but the download fails
+    assert not cache.exists() and not (home / ".cache" / "uv.part").exists()
+    cache.mkdir(parents=True)
+    assert "exists already" in run("restore")
+    # The cache is there already: nothing to save unless uv adds to it.
+    assert "up to date" in run("save")
+    # Without a bucket, it's off.
+    result = subprocess.run(["bash", str(script), "restore", ""], capture_output=True, text=True)
+    assert result.returncode == 0 and "off" in result.stdout
