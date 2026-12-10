@@ -20,6 +20,15 @@ def recipe_param(recipe_name: str) -> str:
     return f"{PARAM_PREFIX}/recipes/{recipe_name}"
 
 
+def recipe_bucket_name(recipe_name: str, account: str, region: str) -> str:
+    """The name of the private bucket setup creates for a recipe with a [bucket] section. Bucket names are global, so
+    it includes the account and region; launch works it out the same way."""
+    name = f"ec2-job-runner-{recipe_name}-{account}-{region}"
+    if len(name) > 63:
+        raise UserError(f"Recipe {recipe_name}: its name is too long for a bucket name ({name})")
+    return name
+
+
 @dataclass
 class NetworkConfig:
     vpc_id: str

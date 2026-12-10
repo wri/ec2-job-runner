@@ -1,3 +1,4 @@
+import io
 import json
 from datetime import UTC, datetime
 
@@ -5,11 +6,19 @@ import pytest
 from botocore.exceptions import ClientError
 
 from ec2_job_runner.aws import Identity, UserError, owner_from_identity, validate_owner
-from ec2_job_runner.cli import build_parser, command_to_script, launch_in_zones, parse_args
+from ec2_job_runner.cli import (
+    build_parser,
+    command_to_script,
+    launch_in_zones,
+    parse_args,
+    parse_latest,
+    resolve_latest,
+)
+from ec2_job_runner.config import recipe_bucket_name
 from ec2_job_runner.connect import build_start_session_command
 from ec2_job_runner.instances import build_run_instances_request, latest_ami, make_tags
 from ec2_job_runner.pricing import LaunchOption, build_options, parse_on_demand_price, zone_order
-from ec2_job_runner.recipe import list_recipes, load_recipe
+from ec2_job_runner.recipe import Latest, RecipeBucket, list_recipes, load_recipe
 from ec2_job_runner.setup import (
     bucket_policy_statements,
     check_role,
@@ -418,6 +427,152 @@ def test_instance_profile_template_with_recipe_statements():
     ]
 
 
+def test_instance_profile_template_with_recipe_bucket():
+    tags = [{"Key": "wri:owner", "Value": "jane.doe@example.org"}, {"Key": "wri:project", "Value": "x"}]
+    bucket = {"name": "ec2-job-runner-x-111111111111-us-east-1", "expire_days": 90, "tags": tags}
+    template = instance_profile_template("x", [], bucket)
+    props = template["Resources"]["Bucket"]["Properties"]
+    assert props["BucketName"] == bucket["name"] and props["Tags"] == tags
+    assert all(props["PublicAccessBlockConfiguration"].values()) and len(props["PublicAccessBlockConfiguration"]) == 4
+    assert props["BucketEncryption"]["ServerSideEncryptionConfiguration"][0]["ServerSideEncryptionByDefault"] == {
+        "SSEAlgorithm": "AES256"
+    }
+    rules = {r["Id"]: r for r in props["LifecycleConfiguration"]["Rules"]}
+    assert rules["ExpireObjects"]["ExpirationInDays"] == 90
+    assert rules["AbortIncompleteUploads"]["AbortIncompleteMultipartUpload"] == {"DaysAfterInitiation": 1}
+    [policy] = template["Resources"]["Role"]["Properties"]["Policies"]
+    assert policy["PolicyDocument"]["Statement"] == [
+        {
+            "Sid": "RecipeBucket",
+            "Effect": "Allow",
+            "Action": ["s3:GetObject", "s3:PutObject"],
+            "Resource": {"Fn::Sub": "${Bucket.Arn}/*"},
+        }
+    ]
+    assert template["Outputs"]["BucketName"] == {"Value": {"Ref": "Bucket"}}
+    # Without expire_days, only the rule for unfinished uploads.
+    no_expiry = instance_profile_template("x", [], {**bucket, "expire_days": None})["Resources"]["Bucket"]
+    assert [r["Id"] for r in no_expiry["Properties"]["LifecycleConfiguration"]["Rules"]] == ["AbortIncompleteUploads"]
+    assert "Bucket" not in instance_profile_template("x")["Resources"]
+    # With list_prefixes, listing limited to them.
+    listing = instance_profile_template("x", [], {**bucket, "list_prefixes": ["cache/", "logs/"]})
+    [policy] = listing["Resources"]["Role"]["Properties"]["Policies"]
+    assert policy["PolicyDocument"]["Statement"][1] == {
+        "Sid": "ListRecipeBucket",
+        "Effect": "Allow",
+        "Action": "s3:ListBucket",
+        "Resource": {"Fn::GetAtt": ["Bucket", "Arn"]},
+        "Condition": {"StringLike": {"s3:prefix": ["cache/*", "logs/*"]}},
+    }
+    # With write_prefixes, reads anywhere but writes only there.
+    writing = instance_profile_template("x", [], {**bucket, "write_prefixes": ["cache/", "logs/"]})
+    [policy] = writing["Resources"]["Role"]["Properties"]["Policies"]
+    assert policy["PolicyDocument"]["Statement"] == [
+        {
+            "Sid": "ReadRecipeBucket",
+            "Effect": "Allow",
+            "Action": "s3:GetObject",
+            "Resource": {"Fn::Sub": "${Bucket.Arn}/*"},
+        },
+        {
+            "Sid": "WriteRecipeBucket",
+            "Effect": "Allow",
+            "Action": "s3:PutObject",
+            "Resource": [{"Fn::Sub": "${Bucket.Arn}/cache/*"}, {"Fn::Sub": "${Bucket.Arn}/logs/*"}],
+        },
+    ]
+
+
+def test_recipe_bucket(monkeypatch, tmp_path):
+    assert load_recipe("hello-world").bucket is None
+    assert _recipe_from_toml(monkeypatch, tmp_path, "[bucket]").bucket == RecipeBucket()
+    assert _recipe_from_toml(monkeypatch, tmp_path, "[bucket]\nexpire_days = 7").bucket == RecipeBucket(7)
+    listing = _recipe_from_toml(monkeypatch, tmp_path, '[bucket]\nlist_prefixes = ["a/"]').bucket
+    assert listing == RecipeBucket(list_prefixes=("a/",))
+    writing = _recipe_from_toml(monkeypatch, tmp_path, '[bucket]\nwrite_prefixes = ["a/", "b/"]').bucket
+    assert writing == RecipeBucket(write_prefixes=("a/", "b/"))
+    for key in ("list_prefixes", "write_prefixes"):
+        for bad in ('"a/"', '["a"]', "[1]"):
+            with pytest.raises(UserError, match=key):
+                _recipe_from_toml(monkeypatch, tmp_path, f"[bucket]\n{key} = {bad}")
+    for bad in ("0", "1.5", '"7"'):
+        with pytest.raises(UserError, match="expire_days"):
+            _recipe_from_toml(monkeypatch, tmp_path, f"[bucket]\nexpire_days = {bad}")
+    assert recipe_bucket_name("solweig-gpu", "540362055257", "us-east-1") == (
+        "ec2-job-runner-solweig-gpu-540362055257-us-east-1"
+    )
+    with pytest.raises(UserError, match="too long"):
+        recipe_bucket_name("a-very-long-recipe-name-indeed", "540362055257", "ap-southeast-2")
+
+
+LATEST_TOML = '[bucket]\n[variables.COMMIT]\ndefault = "latest"\nlatest = { file = "code/latest", field = "commit" }'
+
+
+def test_recipe_variable_latest(monkeypatch, tmp_path):
+    recipe = _recipe_from_toml(monkeypatch, tmp_path, LATEST_TOML)
+    assert recipe.variables["COMMIT"].latest == Latest(file="code/latest", field="commit")
+    plain = _recipe_from_toml(monkeypatch, tmp_path, '[bucket]\n[variables.X]\nlatest = { file = "x" }')
+    assert plain.variables["X"].latest == Latest(file="x", field="value")
+    with pytest.raises(UserError, match="needs \\[bucket\\]"):
+        _recipe_from_toml(monkeypatch, tmp_path, LATEST_TOML.removeprefix("[bucket]\n"))
+    for bad in ('"code/latest"', "{ field = 'commit' }", '{ file = "/code/latest" }', '{ file = "" }'):
+        with pytest.raises(UserError, match="latest must be"):
+            _recipe_from_toml(monkeypatch, tmp_path, f"[bucket]\n[variables.X]\nlatest = {bad}")
+
+
+def test_parse_latest():
+    latest = Latest(file="code/latest", field="commit")
+    text = '{"author": "Jane Doe", "commit": " abc123 ", "date": "2026-12-08", "subject": "Fix it"}'
+    assert list(parse_latest(text, latest, "s3://b/code/latest").items()) == [
+        ("commit", "abc123"),
+        ("author", "Jane Doe"),
+        ("date", "2026-12-08"),
+        ("subject", "Fix it"),
+    ]
+    assert parse_latest("abc123\n", latest, "s3://b/code/latest") == {"commit": "abc123"}  # one line of text
+    for bad in ("two words", "", '{"author": "x"}', '{"commit": ""}', '["abc123"]'):
+        with pytest.raises(UserError, match="s3://b/code/latest"):
+            parse_latest(bad, latest, "s3://b/code/latest")
+
+
+class _FakeS3:
+    def __init__(self, objects: dict[str, str]):
+        self.objects = objects
+
+    def get_object(self, Bucket, Key):  # noqa: N803 (boto3's names)
+        if Key not in self.objects:
+            raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
+        return {"Body": io.BytesIO(self.objects[Key].encode())}
+
+
+def test_resolve_latest(monkeypatch, tmp_path, capsys):
+    recipe = _recipe_from_toml(monkeypatch, tmp_path, LATEST_TOML)
+    s3 = _FakeS3({"code/latest": '{"commit": "abc123", "author": "Jane Doe", "subject": "Fix it"}'})
+    # No terminal (or --yes): shows what "latest" is and uses it, without asking.
+    monkeypatch.setattr("ec2_job_runner.ui.can_ask", lambda: False)
+    env = {"COMMIT": "latest", "OTHER": "latest"}
+    resolve_latest(recipe, env, s3, "bucket")
+    assert env == {"COMMIT": "abc123", "OTHER": "latest"}
+    out = capsys.readouterr().out
+    assert "abc123" in out and "s3://bucket/code/latest" in out and "author: Jane Doe" in out
+    # A value that isn't "latest" is left alone, and nothing is read.
+    env = {"COMMIT": "def456"}
+    resolve_latest(recipe, env, _FakeS3({}), "bucket")
+    assert env == {"COMMIT": "def456"}
+    # With a terminal, it asks; no stops the launch.
+    monkeypatch.setattr("ec2_job_runner.ui.can_ask", lambda: True)
+    monkeypatch.setattr("ec2_job_runner.ui.confirm", lambda message, default=True: False)
+    with pytest.raises(UserError, match="--env COMMIT="):
+        resolve_latest(recipe, {"COMMIT": "latest"}, s3, "bucket")
+    monkeypatch.setattr("ec2_job_runner.ui.confirm", lambda message, default=True: True)
+    env = {"COMMIT": "latest"}
+    resolve_latest(recipe, env, s3, "bucket")
+    assert env == {"COMMIT": "abc123"}
+    # Nothing uploaded yet.
+    with pytest.raises(UserError, match="NoSuchKey.*--env COMMIT="):
+        resolve_latest(recipe, {"COMMIT": "latest"}, _FakeS3({}), "bucket")
+
+
 def test_bucket_policy_statements_only_for_other_accounts_buckets():
     role = "arn:aws:iam::1:role/ec2-job-runner/ec2-job-runner-x"
     statements = [
@@ -479,6 +634,9 @@ def test_check_role_reports_missing_recipe_permissions():
     assert "s3:GetObject on arn:aws:s3:::b/*" in warning
     [warning] = check_role(FakeRoleIam(set(), ssm_core=False), role, [])
     assert "AmazonSSMManagedInstanceCore" in warning
+    # A statement with a condition isn't checked: the simulator lacks the request's context.
+    listing = {"Effect": "Allow", "Action": ["s3:ListBucket"], "Resource": ["arn:aws:s3:::b"], "Condition": {"x": {}}}
+    assert check_role(FakeRoleIam({("s3:ListBucket", "arn:aws:s3:::b")}), role, [listing]) == []
 
 
 class FakeOwnerSession:

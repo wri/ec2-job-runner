@@ -1,15 +1,18 @@
 import base64
+import gzip
+import os
 import re
 import shutil
 import subprocess
 
 import pytest
 
-from ec2_job_runner.userdata import render_env_file, render_job_script, render_user_data
+from ec2_job_runner.userdata import STATE_DIR, render_env_file, render_job_script, render_user_data
 
 
 def _decoded_blobs(user_data: str) -> list[str]:
-    return [base64.b64decode(b).decode() for b in re.findall(r"echo '([A-Za-z0-9+/=]*)' \| base64 -d", user_data)]
+    blobs = re.findall(r"echo '([A-Za-z0-9+/=]*)' \| base64 -d \| gunzip", user_data)
+    return [gzip.decompress(base64.b64decode(b)).decode() for b in blobs]
 
 
 def _render(**overrides):
@@ -93,6 +96,25 @@ def test_terminate_when_done():
     assert "@@" not in render_job_script(terminate_when_done=True)
 
 
+@pytest.mark.parametrize("terminate", [True, False])
+def test_failed_setup_terminates_when_asked(tmp_path, terminate):
+    """Runs the job script after a failed setup, with a stub sudo that records what it was asked to do."""
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "failed").touch()
+    stubs = tmp_path / "bin"
+    stubs.mkdir()
+    (stubs / "sudo").write_text(f'#!/bin/bash\necho "$*" >> {tmp_path}/sudo.log\n')
+    (stubs / "sudo").chmod(0o755)
+    script = render_job_script(terminate_when_done=terminate).replace(STATE_DIR, str(state))
+    env = {**os.environ, "PATH": f"{stubs}:{os.environ['PATH']}", "HOME": str(tmp_path)}
+    result = subprocess.run(["bash", "-c", script], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    assert result.returncode == 1 and "setup FAILED" in result.stdout
+    sudo_log = (tmp_path / "sudo.log").read_text() if (tmp_path / "sudo.log").exists() else ""
+    assert ("shutdown -h --no-wall +2" in sudo_log) == terminate
+    assert ("will terminate at" in result.stdout) == terminate
+
+
 def test_no_placeholders_left():
     for multiplexer in ("screen", "tmux", "none"):
         assert "@@" not in _render(multiplexer=multiplexer)
@@ -105,7 +127,7 @@ def test_rejects_bad_env_key():
 
 def test_rejects_oversized_user_data():
     with pytest.raises(ValueError):
-        _render(command="x" * 20000)
+        _render(command=base64.b64encode(os.urandom(15000)).decode())  # doesn't compress much
 
 
 @pytest.mark.skipif(not shutil.which("bash"), reason="needs bash")
