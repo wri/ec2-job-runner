@@ -1,14 +1,18 @@
-# SOLWEIG-GPU, https://github.com/wri/SOLWEIG-GPU, on an NVIDIA GPU instance.
+# The SOLWEIG-GPU benchmark (bench/bench.py in wri/cities-heat-pipeline) on an NVIDIA GPU instance.
 #
-# `solweig-bench` runs the repo's benchmark (bench/bench.py) and uploads its results JSON to S3. The default command is
-# a quick test on a 400 x 400 px crop of the sample data, 4 hours, and the instance terminates when it finishes:
+# The benchmark pins the model (wri/SOLWEIG-GPU) to a commit, and its lock pins every package. Upload them from
+# cities-heat-pipeline with `just bench-upload [COMMIT]`, which puts the files as committed in the recipe's bucket
+# (code/<commit>/) and prints the command to run. Setup downloads them and builds that locked environment.
+# `solweig-bench` runs bench.py in it (uv run --locked), uploads its results JSON to S3 and rebuilds the report of
+# all runs there. The default command is a quick test on a 400 x 400 px crop of the sample data, 4 hours, and the instance terminates
+# when it finishes:
 #
-#   ec2-job run solweig-gpu --spot --type g4dn.xlarge
+#   ec2-job run solweig-gpu --spot --type g4dn.xlarge --env PIPELINE_COMMIT=<full commit>
 #
 # Or `ec2-job launch solweig-gpu`, then `solweig-bench --help` on the instance.
 
 name = "solweig-gpu"
-description = "SOLWEIG-GPU (wri/SOLWEIG-GPU) on an NVIDIA GPU, with its benchmark"
+description = "The SOLWEIG-GPU benchmark (wri/cities-heat-pipeline) on an NVIDIA GPU"
 project_tag = "solweig-gpu"
 
 [instance]
@@ -22,9 +26,13 @@ ami_param = "/aws/service/deeplearning/ami/x86_64/base-oss-nvidia-driver-gpu-ubu
 [instance.types]
 small = ["g4dn.xlarge", "g5.xlarge", "g6.xlarge"]
 
-[variables.SOLWEIG_REF]
-label = "SOLWEIG-GPU branch or commit"
-default = "main"
+# The cities-heat-pipeline commit whose benchmark runs (full, as `just bench-upload` prints it), or "latest": the
+# last one uploaded. Launch then shows that commit (from code/latest: its author, date and subject), asks to confirm,
+# and gives the instance the commit itself. The results record the commit either way.
+[variables.PIPELINE_COMMIT]
+label = "cities-heat-pipeline commit (uploaded with just bench-upload), or latest"
+default = "latest"
+latest = { file = "code/latest", field = "commit" }
 
 [setup]
 script_file = "solweig-gpu-setup.sh"
@@ -34,13 +42,31 @@ default_command = """
 solweig-bench --download --crop 400 --tile-size 400 --overlap 0 \
   --start "2020-08-13 12:00:00" --end "2020-08-13 15:00:00" --label "ec2-job-runner smoke test"
 """
-# The results are in S3 by the time the command finishes, so don't leave a GPU running. --keep-running to keep it.
+# The results and the report are in S3 by the time the command finishes, so don't leave a GPU running. --keep-running to keep it.
 terminate_when_done = true
 
-# Permissions for the role `ec2-job setup solweig-gpu` creates (on top of Session Manager): upload benchmark results.
-# The bucket is in the cities account, like the role.
+# Permissions for the role `ec2-job setup solweig-gpu` creates (on top of Session Manager): the public benchmark report
+# (results/<run>.json, runs/<run>.html, findings/, index.html), which solweig-bench adds each run's results to and
+# rebuilds. Everything written there is public. The bucket is in the cities account, like the role.
 [[role.statements]]
-Sid = "UploadBenchmarkResults"
+Sid = "BenchmarkReport"
 Effect = "Allow"
-Action = ["s3:PutObject"]
-Resource = ["arn:aws:s3:::wri-cities-tcm/benchmarks/solweig-gpu/results/*"]
+Action = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"]
+Resource = ["arn:aws:s3:::wri-cities-tcm/benchmarks/solweig-gpu/*"]
+
+[[role.statements]]
+Sid = "ListBenchmarkReport"
+Effect = "Allow"
+Action = ["s3:ListBucket"]
+Resource = ["arn:aws:s3:::wri-cities-tcm"]
+Condition = { StringLike = { "s3:prefix" = ["benchmarks/solweig-gpu/*"] } }
+
+# A private bucket for the benchmark code (code/<commit>/, from `just bench-upload`) and the Python package cache (see
+# solweig-gpu-setup.sh), which setup creates with the role. Objects not rewritten for 90 days go: a cache, so the next
+# instance saves a fresh one without old packages in it; code, so re-upload a commit to benchmark it again.
+# The role can read it all, but write only the package cache and measurements/ (logs from timed runs), so a job can't
+# change the code other instances run. It can list both (so the cache's "is there one?" check works).
+[bucket]
+expire_days = 90
+list_prefixes = ["package-cache/", "measurements/"]
+write_prefixes = ["package-cache/", "measurements/"]

@@ -74,19 +74,63 @@ instance terminates, so make sure outputs are uploaded (no `-nu`) before it does
 
 ## Running SOLWEIG-GPU
 
-The `solweig-gpu` recipe runs [wri/SOLWEIG-GPU](https://github.com/wri/SOLWEIG-GPU) on an NVIDIA GPU instance, from
-AWS's Deep Learning Base AMI (Ubuntu 24.04 with the NVIDIA driver). At first boot the instance turns off automatic
-updates (they can break the driver), installs GDAL and uv, clones the repo at the chosen branch or commit (default
-`main`; change with `--env SOLWEIG_REF=<branch or commit>`), builds the Python environment, and fails setup unless
-PyTorch can use and compile for the GPU. `solweig-bench` runs the repo's `bench/bench.py` with the arguments you give
-it and uploads each results JSON to `s3://wri-cities-tcm/benchmarks/solweig-gpu/results/`.
+The `solweig-gpu` recipe runs the SOLWEIG-GPU benchmark (`bench/bench.py` in
+[wri/cities-heat-pipeline](https://github.com/wri/cities-heat-pipeline)) on an NVIDIA GPU instance, from AWS's Deep
+Learning Base AMI (Ubuntu 24.04 with the NVIDIA driver). The benchmark pins the model,
+[wri/SOLWEIG-GPU](https://github.com/wri/SOLWEIG-GPU), to a commit, and its lock (`bench.py.lock`) pins that and
+every other package, PyTorch included.
+
+First upload the benchmark as committed, from cities-heat-pipeline (default: its `HEAD`; it refuses uncommitted
+changes). It goes to `code/<commit>/` in the recipe's private bucket (`ec2-job-runner-solweig-gpu-<account>-<region>`,
+which `ec2-job setup` creates), and `code/latest` then names that commit, with its author, date and subject. It
+prints the command to run:
+
+```
+export AWS_PROFILE=<your profile>
+aws sso login
+just bench-upload            # or: just bench-upload <commit>
+```
+
+`PIPELINE_COMMIT` picks the commit to run: a full commit, or `latest` (the default), the last one uploaded. With
+`latest`, launch shows that commit's author, date and subject and asks you to confirm it (with `--yes` it only shows
+them), then gives the instance the commit itself. Instances can read the bucket but write only `package-cache/` and
+`measurements/`, so a job can't change the code that others run.
+
+At first boot the instance turns off automatic updates (they can break the driver), downloads the benchmark at that
+commit, installs GDAL and uv, builds the locked environment (`uv run --locked`; uv fetches SOLWEIG-GPU at the pinned
+commit itself, so there's no checkout), and fails setup unless, in that environment, PyTorch can use and compile for the GPU (`bench.py --check-gpu`). Setup
+fails with a clear message if that commit wasn't uploaded. `solweig-bench` runs `bench.py` in the same environment
+with the arguments you give it, prints the commits it runs (`PROVENANCE` lines: the cities-heat-pipeline commit, the
+lock's SHA-256 and the SOLWEIG-GPU commit from the lock), and uploads each results JSON to
+`s3://wri-cities-tcm/benchmarks/solweig-gpu/results/`. It then rebuilds the public report of all runs there
+(`index.html` and a page per run in `runs/`), as `bench/publish_report.sh` in cities-heat-pipeline does, and prints
+the links. The role can read, write and delete under `benchmarks/solweig-gpu/` (everything there is public). If two
+runs finish at the same moment, the report may miss one until the next run.
 
 A quick test (a 400 × 400 px crop of the sample data, 4 hours; the recipe's default command). The instance
 terminates when the command finishes (add `--keep-running` to keep it):
 
 ```
-ec2-job run solweig-gpu --spot --type g4dn.xlarge
+ec2-job run solweig-gpu --spot --type g4dn.xlarge    # or: --env PIPELINE_COMMIT=<full commit>
 ```
+
+Setup takes about 5 minutes the first time a lock is used, mostly downloading the Python environment (about 5.7 GB:
+PyTorch and NVIDIA's CUDA libraries). To save most of that, setup keeps uv's package cache as a tarball in the
+recipe's bucket, one per lock file (its SHA-256), OS, CPU type and Python version. Each instance restores it while apt
+runs, and saves it back if there was none, or if uv had to download 500 MB or more. The lock fixes the versions, so
+you get the same packages with or without it. If the cache can't be read or written, setup carries on with PyPI.
+Objects in the bucket that haven't been written for 90 days expire: a cache, so the next instance saves a fresh one
+(to start afresh sooner, delete it), and uploaded code, so run `just bench-upload <commit>` again to benchmark an old
+commit:
+
+```
+export AWS_PROFILE=<your profile>
+aws sso login
+aws s3 rm --recursive s3://ec2-job-runner-solweig-gpu-<account>-us-east-1/package-cache/
+```
+
+Each setup step checks whether it's already done, logs `SETUP-CHANGED <step>: <why>` when it has to do something,
+and `SETUP-STEP <step> <seconds>s` when it ends.
 
 ## Commands
 

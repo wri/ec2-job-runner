@@ -99,11 +99,43 @@ def test_solweig_gpu_recipe():
     assert recipe.project_tag == "solweig-gpu"
     assert recipe.ami_param.startswith("/aws/service/deeplearning/ami/x86_64/")
     assert all(t.startswith(("g4dn.", "g5.", "g6.")) for t in recipe.all_instance_types)  # NVIDIA GPU types
-    assert recipe.variables["SOLWEIG_REF"].default == "main"
-    assert "SOLWEIG_REF" in recipe.setup_script and "/usr/local/bin/solweig-bench" in recipe.setup_script
+    assert recipe.variables["PIPELINE_COMMIT"].default == "latest"
+    assert "PIPELINE_COMMIT" in recipe.setup_script and "/usr/local/bin/solweig-bench" in recipe.setup_script
+    assert "SOLWEIG-GPU.git" not in recipe.setup_script  # uv fetches the model at the commit the lock pins
     assert recipe.default_command.startswith("solweig-bench ")
-    assert recipe.role_statements[0]["Action"] == ["s3:PutObject"]
+    # The public report: read, write and delete under it, and list it.
+    report, listing = recipe.role_statements
+    assert report["Action"] == ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"]
+    assert report["Resource"] == ["arn:aws:s3:::wri-cities-tcm/benchmarks/solweig-gpu/*"]
+    assert listing["Action"] == ["s3:ListBucket"] and listing["Resource"] == ["arn:aws:s3:::wri-cities-tcm"]
+    assert listing["Condition"] == {"StringLike": {"s3:prefix": ["benchmarks/solweig-gpu/*"]}}
     assert recipe.terminate_when_done is True
+
+
+def test_solweig_gpu_setup_steps():
+    recipe = load_recipe("solweig-gpu")
+    prefixes = ("package-cache/", "measurements/")
+    assert recipe.bucket == RecipeBucket(expire_days=90, list_prefixes=prefixes, write_prefixes=prefixes)
+    assert recipe.variables["PIPELINE_COMMIT"].latest == Latest(file="code/latest", field="commit")
+    assert all("package-cache" not in str(s["Resource"]) for s in recipe.role_statements)  # the recipe's bucket
+    script = recipe.setup_script
+    # The code comes first (the cache is keyed on its lock). The cache restores in the background from then on, and
+    # uv waits for it; saved only after the GPU check.
+    order = [
+        'aws s3 cp --only-show-errors "$code_url/$commit/$f"',
+        'lock_hash=$(sha256sum "$CODE_DIR/bench.py.lock"',
+        'as_ubuntu solweig-package-cache restore "$package_cache_url" "$lock_hash"',
+        "$APT update",
+        'wait "$package_cache"',
+        "~/.local/bin/uv run --locked --with",
+        "bench.py --check-gpu",
+        "as_ubuntu solweig-package-cache save",
+    ]
+    assert [script.index(s) for s in order] == sorted(script.index(s) for s in order)
+    # Every step is timed, and every step that does something says so.
+    steps = ["driver", "code", "apt", "uv", "scripts", "python-env", "gpu-check", "package-cache-save"]
+    assert all(f"\nstep {s}\n" in script for s in steps)
+    assert all(f"changed {s} " in script for s in ["code", "apt", "uv", "python-env"])
 
 
 def test_unknown_recipe():
