@@ -26,7 +26,7 @@ from .instances import (
     build_run_instances_request,
     find_job_instances,
     get_job_instance,
-    latest_ubuntu_ami,
+    latest_ami,
     make_tags,
     run_instance,
     wait_until_ready,
@@ -156,7 +156,8 @@ def launch_rerun(args, *, spot: bool, instance_type: str, owner: str | None, com
     for pair in args.env:
         rerun.flag("--env", pair)
     rerun.flag("--multiplexer", args.multiplexer)
-    rerun.flag("--terminate-when-done", args.terminate_when_done).flag("--no-connect", args.no_connect)
+    rerun.flag("--terminate-when-done", args.terminate_when_done is True)
+    rerun.flag("--keep-running", args.terminate_when_done is False).flag("--no-connect", args.no_connect)
     if command_words:
         rerun.add("--", *command_words)
     return rerun
@@ -259,13 +260,16 @@ def cmd_launch(args, command: str = "", command_source: str = "") -> int:
 
     max_hours = ui.resolve_value("Max runtime", args.max_hours, recipe.default_max_hours, flag="--max-hours", fmt=hours)
     env = resolve_env(recipe, args.env)
+    terminate_when_done = False
     if command:
         ui.note("Command", _first_line(command), command_source)
-        ui.resolve_value(
+        # The flag that was given, or else the one that changes the recipe's default.
+        flip = not recipe.terminate_when_done if args.terminate_when_done is None else args.terminate_when_done
+        terminate_when_done = ui.resolve_value(
             "When it finishes",
-            True if args.terminate_when_done else None,
-            False,
-            flag="--terminate-when-done",
+            args.terminate_when_done,
+            recipe.terminate_when_done,
+            flag="--terminate-when-done" if flip else "--keep-running",
             fmt=lambda t: (
                 f"terminate the instance ({TERMINATE_GRACE_MINUTES} minutes later)"
                 if t
@@ -304,10 +308,10 @@ def cmd_launch(args, command: str = "", command_source: str = "") -> int:
         command=command,
         env=env,
         max_hours=max_hours,
-        terminate_when_done=args.terminate_when_done,
+        terminate_when_done=terminate_when_done,
         multiplexer=multiplexer,
     )
-    ami_id = latest_ubuntu_ami(ssm, recipe.arch)
+    ami_id = latest_ami(ssm, recipe.arch, recipe.ami_param)
 
     def request_for(zone: str) -> dict:
         return build_run_instances_request(
@@ -329,7 +333,7 @@ def cmd_launch(args, command: str = "", command_source: str = "") -> int:
         connect_rerun.show("Connect with")
         return 0
     wait_until_ready(session, instance_id)
-    return connect(instance_id, session.region_name, args.aws_profile, multiplexer, args.region)
+    return connect(instance_id, session.region_name, args.aws_profile, multiplexer, args.region, ec2=ec2)
 
 
 def cmd_run(args) -> int:
@@ -344,7 +348,7 @@ def cmd_run(args) -> int:
 
 
 def _instance_title(i) -> str:
-    return f"{i.instance_id}  {i.recipe}  {i.instance_type}  {i.state}  up {i.uptime_hours:.1f}h"
+    return f"{i.instance_id}  {i.recipe}  {i.instance_type}  {i.state}  up {i.uptime}"
 
 
 def _pick_instance(args, ec2, owner: str | None):
@@ -366,7 +370,9 @@ def cmd_connect(args) -> int:
     session = make_args_session(args)
     ec2 = session.client("ec2")
     instance = _pick_instance(args, ec2, owner_from_identity(get_identity(session)))
-    return connect(instance.instance_id, session.region_name, args.aws_profile, instance.multiplexer, args.region)
+    return connect(
+        instance.instance_id, session.region_name, args.aws_profile, instance.multiplexer, args.region, ec2=ec2
+    )
 
 
 def cmd_list(args) -> int:
@@ -387,7 +393,7 @@ def cmd_list(args) -> int:
             "spot" if i.spot else "on-demand",
             i.state,
             i.zone,
-            f"{i.uptime_hours:.1f}h",
+            i.uptime,
             i.owner,
         )
     ui.console.print(table)
@@ -516,8 +522,18 @@ def build_parser() -> argparse.ArgumentParser:
             metavar="KEY=VALUE",
             help="environment variable for the job (repeatable)",
         )
-        p.add_argument(
-            "--terminate-when-done", action="store_true", help="terminate the instance when the command finishes"
+        when_done = p.add_mutually_exclusive_group()
+        when_done.add_argument(
+            "--terminate-when-done",
+            action="store_true",
+            default=None,
+            help="terminate the instance when the command finishes (some recipes do by default)",
+        )
+        when_done.add_argument(
+            "--keep-running",
+            dest="terminate_when_done",
+            action="store_false",
+            help="keep the instance running when the command finishes",
         )
         p.add_argument(
             "--multiplexer",

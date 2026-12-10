@@ -72,6 +72,22 @@ Or `ec2-job launch carbon-budget`, then run `run-model` yourself. Everything on 
 instance terminates, so make sure outputs are uploaded (no `-nu`) before it does. Instances terminate after
 `--max-hours` (36 by default).
 
+## Running SOLWEIG-GPU
+
+The `solweig-gpu` recipe runs [wri/SOLWEIG-GPU](https://github.com/wri/SOLWEIG-GPU) on an NVIDIA GPU instance, from
+AWS's Deep Learning Base AMI (Ubuntu 24.04 with the NVIDIA driver). At first boot the instance turns off automatic
+updates (they can break the driver), installs GDAL and uv, clones the repo at the chosen branch or commit (default
+`main`; change with `--env SOLWEIG_REF=<branch or commit>`), builds the Python environment, and fails setup unless
+PyTorch can use and compile for the GPU. `solweig-bench` runs the repo's `bench/bench.py` with the arguments you give
+it and uploads each results JSON to `s3://wri-cities-tcm/benchmarks/solweig-gpu/results/`.
+
+A quick test (a 400 × 400 px crop of the sample data, 4 hours; the recipe's default command). The instance
+terminates when the command finishes (add `--keep-running` to keep it):
+
+```
+ec2-job run solweig-gpu --spot --type g4dn.xlarge
+```
+
 ## Commands
 
 | Command | What it does |
@@ -84,8 +100,9 @@ instance terminates, so make sure outputs are uploaded (no `-nu`) before it does
 | `ec2-job recipes` | List the built-in recipes |
 | `ec2-job setup RECIPE` | Set up an account for a recipe (admins) |
 
-Useful options for `launch` and `run`: `--spot` / `--on-demand`, `--type`, `--max-hours`, `--terminate-when-done`,
-`--env KEY=VALUE`, `--multiplexer`, `--owner`, `--project`, `--no-connect`, `--yes`. Run `ec2-job <command> --help` for all of them.
+Useful options for `launch` and `run`: `--spot` / `--on-demand`, `--type`, `--max-hours`,
+`--terminate-when-done` / `--keep-running` (the recipe sets the default), `--env KEY=VALUE`, `--multiplexer`,
+`--owner`, `--project`, `--no-connect`, `--yes`. Run `ec2-job <command> --help` for all of them.
 
 ### Options, defaults and prompts
 
@@ -174,7 +191,13 @@ A recipe is a TOML file in [src/ec2_job_runner/recipes](src/ec2_job_runner/recip
 [hello-world.toml](src/ec2_job_runner/recipes/hello-world.toml) is the template to copy;
 [carbon-budget.toml](src/ec2_job_runner/recipes/carbon-budget.toml) shows the rest:
 
+- `[instance] ami_param`: the SSM parameter that holds the machine image ID, e.g. an AWS Deep Learning AMI's
+  `/aws/service/deeplearning/ami/...`. Default: the latest Ubuntu 24.04 for `arch`. The image must log in as
+  `ubuntu` and use `/dev/sda1` as its root device, like Ubuntu's own images.
 - `[variables.NAME]`: settings the setup script or command reads from the environment, with a `label` and a
   `default` (no default means launch asks). Users change them with `--env NAME=VALUE`.
 - `[setup] script_file`: a setup script next to the TOML file, run as root at first boot with the job's environment.
+- `[run] default_command`: what `ec2-job run` runs when no command is given after `--`.
+- `[run] terminate_when_done = true`: terminate the instance when the command finishes unless the user adds
+  `--keep-running` (default `false`: keep it unless they add `--terminate-when-done`).
 - `[[role.statements]]`: IAM statements for the role setup creates.

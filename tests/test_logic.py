@@ -1,3 +1,4 @@
+import json
 from datetime import UTC, datetime
 
 import pytest
@@ -6,7 +7,7 @@ from botocore.exceptions import ClientError
 from ec2_job_runner.aws import Identity, UserError, owner_from_identity, validate_owner
 from ec2_job_runner.cli import build_parser, command_to_script, launch_in_zones, parse_args
 from ec2_job_runner.connect import build_start_session_command
-from ec2_job_runner.instances import build_run_instances_request, make_tags
+from ec2_job_runner.instances import build_run_instances_request, latest_ami, make_tags
 from ec2_job_runner.pricing import LaunchOption, build_options, parse_on_demand_price, zone_order
 from ec2_job_runner.recipe import list_recipes, load_recipe
 from ec2_job_runner.setup import (
@@ -84,9 +85,68 @@ def test_carbon_budget_recipe():
     assert recipe.role_statements and not recipe.default_command
 
 
+def test_solweig_gpu_recipe():
+    recipe = load_recipe("solweig-gpu")
+    assert recipe.project_tag == "solweig-gpu"
+    assert recipe.ami_param.startswith("/aws/service/deeplearning/ami/x86_64/")
+    assert all(t.startswith(("g4dn.", "g5.", "g6.")) for t in recipe.all_instance_types)  # NVIDIA GPU types
+    assert recipe.variables["SOLWEIG_REF"].default == "main"
+    assert "SOLWEIG_REF" in recipe.setup_script and "/usr/local/bin/solweig-bench" in recipe.setup_script
+    assert recipe.default_command.startswith("solweig-bench ")
+    assert recipe.role_statements[0]["Action"] == ["s3:PutObject"]
+    assert recipe.terminate_when_done is True
+
+
 def test_unknown_recipe():
     with pytest.raises(UserError):
         load_recipe("../etc/passwd")
+
+
+def _recipe_from_toml(monkeypatch, tmp_path, instance_toml: str):
+    (tmp_path / "custom.toml").write_text(f'[instance]\n{instance_toml}\n[instance.types]\nsmall = ["t3.micro"]\n')
+    monkeypatch.setattr("ec2_job_runner.recipe.resources.files", lambda package: tmp_path)
+    return load_recipe("custom")
+
+
+def test_recipe_ami_param(monkeypatch, tmp_path):
+    param = "/aws/service/deeplearning/ami/x86_64/base-oss-nvidia-driver-gpu-ubuntu-24.04/latest/ami-id"
+    assert _recipe_from_toml(monkeypatch, tmp_path, f'ami_param = "{param}"').ami_param == param
+    assert _recipe_from_toml(monkeypatch, tmp_path, "").ami_param is None
+    with pytest.raises(UserError, match="ami_param"):
+        _recipe_from_toml(monkeypatch, tmp_path, 'ami_param = "ami-0123456789abcdef0"')
+
+
+def test_recipe_terminate_when_done(monkeypatch, tmp_path):
+    assert load_recipe("hello-world").terminate_when_done is False
+    assert _recipe_from_toml(monkeypatch, tmp_path, "[run]\nterminate_when_done = true").terminate_when_done is True
+    with pytest.raises(UserError, match="terminate_when_done"):
+        _recipe_from_toml(monkeypatch, tmp_path, '[run]\nterminate_when_done = "yes"')
+
+
+@pytest.mark.parametrize(
+    "flags, expected",
+    [([], None), (["--terminate-when-done"], True), (["--keep-running"], False)],
+)
+def test_terminate_flags(flags, expected):
+    assert parse_args(["run", "hello-world", *flags]).terminate_when_done is expected
+
+
+def test_terminate_flags_conflict():
+    with pytest.raises(SystemExit):
+        parse_args(["run", "hello-world", "--terminate-when-done", "--keep-running"])
+
+
+def test_latest_ami_uses_recipe_param_else_ubuntu():
+    class FakeSsm:
+        def get_parameter(self, Name):
+            self.name = Name
+            return {"Parameter": {"Value": "ami-123"}}
+
+    ssm = FakeSsm()
+    assert latest_ami(ssm, "arm64") == "ami-123"
+    assert ssm.name == "/aws/service/canonical/ubuntu/server/24.04/stable/current/arm64/hvm/ebs-gp3/ami-id"
+    latest_ami(ssm, "amd64", "/custom/ami-id")
+    assert ssm.name == "/custom/ami-id"
 
 
 # --- Launch request ---
@@ -113,6 +173,9 @@ def test_run_instances_request_spot():
     assert request["NetworkInterfaces"][0]["AssociatePublicIpAddress"] is True
     assert request["IamInstanceProfile"] == {"Name": "my-recipe"}
     assert "BlockDeviceMappings" not in request
+    tagged = {spec["ResourceType"] for spec in request["TagSpecifications"]}
+    assert tagged == {"instance", "volume", "network-interface", "spot-instances-request"}
+    assert all(spec["Tags"] == [{"Key": "a", "Value": "b"}] for spec in request["TagSpecifications"])
 
 
 def test_run_instances_request_on_demand_with_root_volume():
@@ -129,15 +192,27 @@ def test_run_instances_request_on_demand_with_root_volume():
     )
     assert "InstanceMarketOptions" not in request
     assert request["BlockDeviceMappings"][0]["Ebs"]["VolumeSize"] == 50
+    assert {spec["ResourceType"] for spec in request["TagSpecifications"]} == {
+        "instance",
+        "volume",
+        "network-interface",
+    }
 
 
 def test_start_session_command():
     command = build_start_session_command("i-123", "us-east-1", "land", "screen")
     assert command[:5] == ["aws", "ssm", "start-session", "--target", "i-123"]
-    assert '"sudo -iu ubuntu screen -d -R -S job"' in command[command.index("--parameters") + 1]
+    remote = json.loads(command[command.index("--parameters") + 1])["command"][0]
+    # Waits for the job's session before attaching, so it doesn't start a second one.
+    assert remote.startswith("n=0; until [ -e /var/lib/ec2-job-runner/job-started ]")
+    assert remote.endswith("done; exec sudo -iu ubuntu screen -d -R -S job")
     assert command[-2:] == ["--profile", "land"]
     tmux = build_start_session_command("i-123", "us-east-1", None, "tmux")
-    assert '"sudo -iu ubuntu tmux new-session -A -s job"' in tmux[tmux.index("--parameters") + 1]
+    assert json.loads(tmux[tmux.index("--parameters") + 1])["command"][0].endswith(
+        "done; exec sudo -iu ubuntu tmux new-session -A -s job"
+    )
+    none = build_start_session_command("i-123", "us-east-1", None, "none")
+    assert json.loads(none[none.index("--parameters") + 1]) == {"command": ["sudo -iu ubuntu"]}
 
 
 # --- Pricing ---
@@ -516,3 +591,91 @@ def test_settings_ignore_unknown_keys():
 
     config = _from_dict(RecipeAccountConfig, {"instance_profile": "p", "permission_sets": ["A"]})
     assert config == RecipeAccountConfig(instance_profile="p")
+
+
+# --- Closing the session when the instance shuts down ---
+
+
+class _FakeEC2:
+    def __init__(self, states):
+        self.states = list(states)
+
+    def describe_instances(self, InstanceIds):
+        state = self.states.pop(0) if len(self.states) > 1 else self.states[0]
+        if isinstance(state, Exception):
+            raise state
+        return {"Reservations": [{"Instances": [{"State": {"Name": state}}]}]}
+
+
+def _sleeper():
+    import subprocess
+    import sys
+
+    return subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+
+
+def test_watch_instance_ends_session_when_instance_shuts_down(monkeypatch):
+    import threading
+
+    from ec2_job_runner import connect as connect_module
+
+    monkeypatch.setattr(connect_module, "WATCH_SECONDS", 0.01)
+    ec2 = _FakeEC2(["running", RuntimeError("expired sign-in"), "running", "shutting-down"])
+    process = _sleeper()
+    state = connect_module.watch_instance(ec2, "i-123", process, threading.Event())
+    assert state == "shutting-down"
+    assert process.wait(timeout=5) != 0
+
+
+def test_watch_instance_stops_when_session_ends(monkeypatch):
+    import threading
+
+    from ec2_job_runner import connect as connect_module
+
+    monkeypatch.setattr(connect_module, "WATCH_SECONDS", 0.01)
+    done = threading.Event()
+    done.set()
+    process = _sleeper()
+    try:
+        assert connect_module.watch_instance(_FakeEC2(["shutting-down"]), "i-123", process, done) is None
+        assert process.poll() is None
+    finally:
+        process.kill()
+
+
+@pytest.mark.skipif(__import__("os").name == "nt", reason="uses ps")
+def test_end_session_stops_child_processes():
+    import subprocess
+    import sys
+    import time
+
+    from ec2_job_runner.connect import end_session
+
+    # Like the AWS CLI running the Session Manager plugin: a parent that waits on a child.
+    parent = subprocess.Popen(
+        [sys.executable, "-c", "import subprocess; subprocess.run(['sleep', '30'])"],
+    )
+    time.sleep(0.5)
+    children = subprocess.run(["pgrep", "-P", str(parent.pid)], capture_output=True, text=True).stdout.split()
+    assert children
+    end_session(parent)
+    parent.wait(timeout=5)
+    time.sleep(0.2)
+    assert subprocess.run(["ps", "-p", children[0]], capture_output=True).returncode != 0
+
+
+@pytest.mark.parametrize(
+    "seconds, expected",
+    [
+        (0, "0m"),
+        (59, "0m"),
+        (45 * 60, "45m"),
+        (3600, "1h 00m"),
+        (2 * 3600 + 5 * 60 + 30, "2h 05m"),
+        (36 * 3600, "36h 00m"),
+    ],
+)
+def test_format_duration(seconds, expected):
+    from ec2_job_runner.instances import format_duration
+
+    assert format_duration(seconds) == expected

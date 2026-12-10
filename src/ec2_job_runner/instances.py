@@ -34,8 +34,10 @@ def make_tags(
     ]
 
 
-def latest_ubuntu_ami(ssm, arch: str) -> str:
-    return ssm.get_parameter(Name=UBUNTU_AMI_PARAM.format(arch=arch))["Parameter"]["Value"]
+def latest_ami(ssm, arch: str, ami_param: str | None = None) -> str:
+    """Image ID from the recipe's SSM parameter, or the latest Ubuntu 24.04 for the architecture."""
+    name = ami_param or UBUNTU_AMI_PARAM.format(arch=arch)
+    return ssm.get_parameter(Name=name)["Parameter"]["Value"]
 
 
 def build_run_instances_request(
@@ -69,9 +71,11 @@ def build_run_instances_request(
         # IMDSv2 only. Hop limit 2 lets Docker containers on the instance reach the instance profile credentials.
         "MetadataOptions": {"HttpTokens": "required", "HttpPutResponseHopLimit": 2, "HttpEndpoint": "enabled"},
         "InstanceInitiatedShutdownBehavior": "terminate",
+        # Tag everything the launch creates, so costs (including the public IPv4 address) show up by owner and project.
         "TagSpecifications": [
             {"ResourceType": "instance", "Tags": tags},
             {"ResourceType": "volume", "Tags": tags},
+            {"ResourceType": "network-interface", "Tags": tags},
         ],
     }
     if spot:
@@ -79,6 +83,7 @@ def build_run_instances_request(
             "MarketType": "spot",
             "SpotOptions": {"SpotInstanceType": "one-time", "InstanceInterruptionBehavior": "terminate"},
         }
+        request["TagSpecifications"].append({"ResourceType": "spot-instances-request", "Tags": tags})
     if root_volume_gb:
         request["BlockDeviceMappings"] = [
             {"DeviceName": "/dev/sda1", "Ebs": {"VolumeSize": root_volume_gb, "VolumeType": "gp3"}}
@@ -151,8 +156,14 @@ class JobInstance:
     multiplexer: str
 
     @property
-    def uptime_hours(self) -> float:
-        return (datetime.now(UTC) - self.launch_time).total_seconds() / 3600
+    def uptime(self) -> str:
+        return format_duration((datetime.now(UTC) - self.launch_time).total_seconds())
+
+
+def format_duration(seconds: float) -> str:
+    """Hours and minutes, e.g. "45m" or "2h 05m"."""
+    hours, minutes = divmod(max(int(seconds // 60), 0), 60)
+    return f"{hours}h {minutes:02d}m" if hours else f"{minutes}m"
 
 
 def _from_description(instance: dict) -> JobInstance:

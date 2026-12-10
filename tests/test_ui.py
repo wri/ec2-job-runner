@@ -91,6 +91,12 @@ def test_launch_rerun_includes_choices_but_not_defaults_or_yes():
     )
 
 
+def test_launch_rerun_keeps_keep_running():
+    args = parse_args(["run", "solweig-gpu", "--keep-running"])
+    rerun = launch_rerun(args, spot=False, instance_type="g4dn.xlarge", owner=None, command_words=args.command)
+    assert rerun.text() == "ec2-job run solweig-gpu --on-demand --type g4dn.xlarge --keep-running"
+
+
 def test_launch_rerun_keeps_overrides():
     args = parse_args(
         ["launch", "hello-world", "--max-hours", "2.0", "--project", "p", "--multiplexer", "none", "--no-connect"]
